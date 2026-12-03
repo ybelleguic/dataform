@@ -1,15 +1,29 @@
-import { BigQuery, GetTablesResponse, TableField, TableMetadata } from "@google-cloud/bigquery";
+import {
+  BigQuery,
+  BigQueryOptions,
+  GetTablesResponse,
+  TableField,
+  TableMetadata,
+} from "@google-cloud/bigquery";
+import { AuthClient } from "google-auth-library";
 import Long from "long";
 import { PromisePoolExecutor } from "promise-pool-executor";
 
+import {
+  createAuthClient,
+  createImpersonatedClient,
+  DeferredAuthClient,
+  getGoogleAuthOptions,
+} from "df/cli/api/auth";
+import { KnowledgeCatalogMetadataWriter } from "df/cli/api/catalog/metadata_writer";
+import { buildCatalogAspects } from "df/cli/api/catalog/request_builder";
 import { collectEvaluationQueries, QueryOrAction } from "df/cli/api/dbadapters/execution_sql";
 import {
   IBigQueryError,
   IDbAdapter,
-  IDbClient,
   IExecutionResult,
   IExecutionResultRaw,
-  OnCancel
+  OnCancel,
 } from "df/cli/api/dbadapters/index";
 import { parseBigqueryEvalError } from "df/cli/api/utils/error_parsing";
 import { LimitedResultSet } from "df/cli/api/utils/results";
@@ -17,13 +31,16 @@ import { coerceAsError } from "df/common/errors/errors";
 import { retry } from "df/common/promises";
 import { dataform } from "df/protos/ts";
 
-const EXTRA_GOOGLE_SCOPES = ["https://www.googleapis.com/auth/drive"];
+// Needed to query BigQuery external tables backed by Google Drive.
+export const BIGQUERY_EXTRA_SCOPES: readonly string[] = [
+  "https://www.googleapis.com/auth/drive.readonly",
+];
 
 const BIGQUERY_DATE_RELATED_FIELDS = [
   "BigQueryDate",
   "BigQueryTime",
   "BigQueryTimestamp",
-  "BigQueryDatetime"
+  "BigQueryDatetime",
 ];
 
 const BIGQUERY_INTERNAL_ERROR_JOB_MAX_ATTEMPTS = 3;
@@ -39,21 +56,53 @@ export interface IBigQueryExecutionOptions {
 
 export type BigQueryClientProvider = (projectId?: string) => BigQuery;
 
+export { createAuthClient, createImpersonatedClient, DeferredAuthClient, getGoogleAuthOptions };
+
+/** Returns whether `actionDescriptor` carries BigQuery table metadata (`description`, `columns`, or `labels`). */
+export function hasBigQueryTableMetadata(
+  actionDescriptor: dataform.IActionDescriptor | null | undefined,
+): boolean {
+  return (
+    !!actionDescriptor?.description ||
+    !!actionDescriptor?.columns?.length ||
+    Object.keys(actionDescriptor?.bigqueryLabels || {}).length > 0
+  );
+}
+
+/**
+ * Builds the BigQuery client options for the given credentials. When `credentials.credentials`
+ * (a service account key) is empty, the client authenticates with Application Default Credentials.
+ * When `authClient` is given (see `createAuthClient()`), the client authenticates with it instead.
+ */
+export function getBigQueryClientOptions(
+  credentials: dataform.IBigQuery,
+  projectId?: string,
+  authClient?: AuthClient,
+): BigQueryOptions {
+  return {
+    projectId: projectId || credentials.projectId,
+    scopes: [...BIGQUERY_EXTRA_SCOPES],
+    // Unset proto string fields read as "", which BigQuery rejects as a job location. Pass
+    // undefined instead so that BigQuery auto-selects the location.
+    location: credentials.location || undefined,
+    universeDomain: credentials.universeDomain || undefined,
+    ...getGoogleAuthOptions(credentials, authClient),
+  };
+}
+
 export function createBigQueryClientProvider(
-  credentials: dataform.IBigQuery
+  credentials: dataform.IBigQuery,
+  sourceClient?: AuthClient,
 ): BigQueryClientProvider {
   const clients = new Map<string, BigQuery>();
+  // Shared by the clients of all projects, so that they reuse the same impersonated token.
+  const authClient = createAuthClient(credentials, BIGQUERY_EXTRA_SCOPES, sourceClient);
   return (projectId?: string) => {
     projectId = projectId || credentials.projectId;
     if (!clients.has(projectId)) {
       clients.set(
         projectId,
-        new BigQuery({
-          projectId,
-          scopes: EXTRA_GOOGLE_SCOPES,
-          location: credentials.location,
-          credentials: credentials.credentials && JSON.parse(credentials.credentials)
-        })
+        new BigQuery(getBigQueryClientOptions(credentials, projectId, authClient)),
       );
     }
     return clients.get(projectId);
@@ -61,26 +110,30 @@ export function createBigQueryClientProvider(
 }
 
 export class BigQueryDbAdapter implements IDbAdapter {
-  private bigQueryCredentials: dataform.IBigQuery;
   private pool: PromisePoolExecutor;
+  private bigQueryCredentials: dataform.IBigQuery;
   private clientProvider: BigQueryClientProvider;
+  private knowledgeCatalogMetadataWriter: KnowledgeCatalogMetadataWriter;
 
   constructor(
     credentials: dataform.IBigQuery,
     options?: {
       concurrencyLimit?: number;
       clientProvider?: BigQueryClientProvider;
-    }
+      knowledgeCatalogMetadataWriter?: KnowledgeCatalogMetadataWriter;
+    },
   ) {
     this.bigQueryCredentials = credentials;
     this.clientProvider = options?.clientProvider || createBigQueryClientProvider(credentials);
+    this.knowledgeCatalogMetadataWriter =
+      options?.knowledgeCatalogMetadataWriter || new KnowledgeCatalogMetadataWriter(credentials);
 
     // Bigquery allows 50 concurrent queries, and a rate limit of 100/user/second by default.
     // These limits should be safely low enough for most projects.
     this.pool = new PromisePoolExecutor({
       concurrencyLimit: options?.concurrencyLimit,
       frequencyWindow: 1000,
-      frequencyLimit: 30
+      frequencyLimit: 30,
     });
   }
 
@@ -93,7 +146,7 @@ export class BigQueryDbAdapter implements IDbAdapter {
       rowLimit?: number;
       byteLimit?: number;
       bigquery?: IBigQueryExecutionOptions;
-    } = { interactive: false, rowLimit: 1000, byteLimit: 1024 * 1024 }
+    } = { interactive: false, rowLimit: 1000, byteLimit: 1024 * 1024 },
   ): Promise<IExecutionResult> {
     if (options?.interactive && options?.bigquery?.labels) {
       throw new Error("BigQuery job labels may not be set for interactive queries.");
@@ -107,24 +160,24 @@ export class BigQueryDbAdapter implements IDbAdapter {
         generator: () =>
           options?.interactive
             ? this.runQuery(
-              statement,
-              options?.params,
-              options?.rowLimit,
-              options?.byteLimit,
-              options.bigquery?.location
-            )
+                statement,
+                options?.params,
+                options?.rowLimit,
+                options?.byteLimit,
+                options.bigquery?.location,
+              )
             : this.createQueryJob(
-              statement,
-              options?.params,
-              options?.rowLimit,
-              options?.byteLimit,
-              options?.onCancel,
-              options?.bigquery?.labels,
-              options?.bigquery?.location,
-              options?.bigquery?.jobPrefix,
-              options?.bigquery?.dryRun,
-              options?.bigquery?.reservation
-            )
+                statement,
+                options?.params,
+                options?.rowLimit,
+                options?.byteLimit,
+                options?.onCancel,
+                options?.bigquery?.labels,
+                options?.bigquery?.location,
+                options?.bigquery?.jobPrefix,
+                options?.bigquery?.dryRun,
+                options?.bigquery?.reservation,
+              ),
       })
       .promise();
   }
@@ -134,8 +187,9 @@ export class BigQueryDbAdapter implements IDbAdapter {
     options: {
       params?: { [name: string]: any };
       rowLimit?: number;
+      maximumBytesBilled?: number;
       bigquery?: IBigQueryExecutionOptions;
-    } = { rowLimit: 1000 }
+    } = {},
   ): Promise<IExecutionResultRaw> {
     if (!statement) {
       throw new Error("Query string cannot be empty");
@@ -143,15 +197,60 @@ export class BigQueryDbAdapter implements IDbAdapter {
     return this.pool
       .addSingleTask({
         generator: async () => {
-          const [rows, , apiResponse] = await this.getClient().query({
-            ...this.prepareQueryOptions(statement, options.rowLimit, options.bigquery, options.params),
-            skipParsing: true
-          } as any);
-          const schema = apiResponse?.schema?.fields?.map((field: any) => convertField(field));
+          const query = {
+            ...this.prepareQueryOptions(
+              statement,
+              options.rowLimit,
+              options.bigquery,
+              options.params,
+            ),
+            maximumBytesBilled:
+              options.maximumBytesBilled !== undefined
+                ? String(options.maximumBytesBilled)
+                : undefined,
+            skipParsing: true,
+          };
+          // A dry run returns no rows and its result has no next page to follow, so the row limit
+          // only applies to a real run.
+          const { rows, schemaFields } =
+            options.rowLimit && !options.bigquery?.dryRun
+              ? await this.queryRawRowsUpToLimit(query, options.rowLimit)
+              : await this.queryAllRawRows(query);
+          const schema = schemaFields?.map((field: any) => convertField(field));
           return { rows, schema, metadata: {} };
-        }
+        },
       })
       .promise();
+  }
+
+  private async queryAllRawRows(query: object) {
+    const [rows, , apiResponse] = await this.getClient().query(query as any);
+    return { rows, schemaFields: apiResponse?.schema?.fields };
+  }
+
+  /**
+   * Returns at most rowLimit rows of a query.
+   *
+   * The client uses maxResults in the query only as a page size and then fetches every page.
+   * Passing maxResults as an option makes it return a single page instead. That page is empty
+   * while the query is still running and can hold fewer than rowLimit rows when the rows are
+   * large, so the next pages are requested until the limit is reached or no page is left.
+   */
+  private async queryRawRowsUpToLimit(query: object, rowLimit: number) {
+    let [pageRows, nextPage, apiResponse]: any[] = await this.getClient().query(query as any, {
+      maxResults: rowLimit,
+    });
+    let rows: any[] = pageRows;
+    let schemaFields = apiResponse?.schema?.fields;
+    while (nextPage && rows.length < rowLimit) {
+      [pageRows, nextPage, apiResponse] = await nextPage.job.getQueryResults({
+        ...nextPage,
+        maxResults: rowLimit - rows.length,
+      });
+      rows = rows.concat(pageRows);
+      schemaFields = schemaFields ?? apiResponse?.schema?.fields;
+    }
+    return { rows: rows.slice(0, rowLimit), schemaFields };
   }
 
   public async evaluate(queryOrAction: QueryOrAction) {
@@ -166,24 +265,24 @@ export class BigQueryDbAdapter implements IDbAdapter {
                 this.getClient().query({
                   useLegacySql: false,
                   query,
-                  dryRun: true
-                })
+                  dryRun: true,
+                }),
             })
             .promise();
           return dataform.QueryEvaluation.create({
             status: dataform.QueryEvaluation.QueryEvaluationStatus.SUCCESS,
             incremental,
-            query
+            query,
           });
         } catch (e) {
           return {
             status: dataform.QueryEvaluation.QueryEvaluationStatus.FAILURE,
             error: parseBigqueryEvalError(e),
             incremental,
-            query
+            query,
           };
         }
-      })
+      }),
     );
   }
 
@@ -192,54 +291,35 @@ export class BigQueryDbAdapter implements IDbAdapter {
     const tablesMetadata: dataform.ITableMetadata[] = [];
 
     await Promise.all(
-      datasetIds.map(async datasetId => {
-        const [tables] = await this.getClient(database)
-          .dataset(datasetId)
-          .getTables({ autoPaginate: true, maxResults: 1000 });
+      datasetIds.map(async (datasetId) => {
+        let tables: GetTablesResponse[0];
+        try {
+          [tables] = await this.getClient(database)
+            .dataset(datasetId)
+            .getTables({ autoPaginate: true, maxResults: 1000 });
+        } catch (e) {
+          if (e?.code === 404 || e?.errors?.[0]?.reason === "notFound") {
+            // The dataset may not exist yet (e.g. before any action writes to it).
+            return;
+          }
+          throw coerceAsError(e);
+        }
         await Promise.all(
-          tables.map(async table => {
+          tables.map(async (table) => {
             const metadata = await this.table({
               database,
               schema: datasetId,
-              name: table.id
+              name: table.id,
             });
             if (metadata) {
               tablesMetadata.push(metadata);
             }
-          })
+          }),
         );
-      })
+      }),
     );
 
     return tablesMetadata;
-  }
-
-  public async search(
-    searchText: string,
-    options: { limit: number } = { limit: 1000 }
-  ): Promise<dataform.ITableMetadata[]> {
-    const results = await this.execute(
-      `select table_catalog, table_schema, table_name
-       from region-${this.bigQueryCredentials.location}.INFORMATION_SCHEMA.COLUMN_FIELD_PATHS
-       where regexp_contains(table_schema, @searchText) or regexp_contains(table_name, @searchText) or regexp_contains(field_path, @searchText)
-       group by 1, 2, 3`,
-      {
-        params: {
-          searchText: `(?i)${searchText}`
-        },
-        interactive: true,
-        rowLimit: options.limit
-      }
-    );
-    return await Promise.all(
-      results.rows.map(row =>
-        this.table({
-          database: row.table_catalog,
-          schema: row.table_schema,
-          name: row.table_name
-        })
-      )
-    );
   }
 
   public async table(target: dataform.ITarget): Promise<dataform.ITableMetadata> {
@@ -258,12 +338,12 @@ export class BigQueryDbAdapter implements IDbAdapter {
       const metadataTarget = {
         database: metadata.tableReference.projectId,
         schema: metadata.tableReference.datasetId,
-        name: metadata.tableReference.tableId
+        name: metadata.tableReference.tableId,
       };
       throw new Error(
         `Target ${JSON.stringify(metadataTarget)} does not match requested target ${JSON.stringify(
-          target
-        )}.`
+          target,
+        )}.`,
       );
     }
 
@@ -275,13 +355,13 @@ export class BigQueryDbAdapter implements IDbAdapter {
             ? dataform.TableMetadata.Type.VIEW
             : dataform.TableMetadata.Type.UNKNOWN,
       target,
-      fields: metadata.schema.fields?.map(field => convertField(field)),
+      fields: metadata.schema.fields?.map((field) => convertField(field)),
       lastUpdatedMillis: Long.fromString(metadata.lastModifiedTime),
       description: metadata.description,
       labels: metadata.labels,
       bigquery: {
-        hasStreamingBuffer: !!metadata.streamingBuffer
-      }
+        hasStreamingBuffer: !!metadata.streamingBuffer,
+      },
     });
   }
 
@@ -292,35 +372,47 @@ export class BigQueryDbAdapter implements IDbAdapter {
       .delete({ ignoreNotFound: true });
   }
 
-  public async schemas(database: string): Promise<string[]> {
-    const data = await this.getClient(database).getDatasets({ autoPaginate: true, maxResults: 1000 });
-    return data[0].map(dataset => dataset.id);
-  }
-
-  public async createSchema(database: string, schema: string): Promise<void> {
-    await this.execute(
-      `create schema if not exists \`${database || this.bigQueryCredentials.projectId}.${schema}\``,
-      { bigquery: { location: this.bigQueryCredentials.location || "US" } }
-    );
+  public async schemas(database?: string): Promise<string[]> {
+    const data = await this.getClient(database).getDatasets({
+      autoPaginate: true,
+      maxResults: 1000,
+    });
+    return data[0].map((dataset) => dataset.id);
   }
 
   public async setMetadata(action: dataform.IExecutionAction): Promise<void> {
     const { target, actionDescriptor } = action;
+    const hasBqMetadata = hasBigQueryTableMetadata(actionDescriptor);
+    const hasCatalogMetadata = !!buildCatalogAspects(actionDescriptor?.metadata);
+    if (!hasBqMetadata && !hasCatalogMetadata) {
+      return;
+    }
 
     const metadata = await this.getMetadata(target);
-    const schemaWithDescription = addDescriptionToMetadata(
-      actionDescriptor.columns,
-      metadata.schema.fields
-    );
+    if (hasBqMetadata) {
+      const schemaWithDescription = addDescriptionToMetadata(
+        actionDescriptor.columns,
+        metadata.schema.fields,
+      );
 
-    await this.getClient(target.database)
-      .dataset(target.schema)
-      .table(target.name)
-      .setMetadata({
+      await this.getClient(target.database).dataset(target.schema).table(target.name).setMetadata({
         description: actionDescriptor.description,
         schema: schemaWithDescription,
-        labels: actionDescriptor.bigqueryLabels
+        labels: actionDescriptor.bigqueryLabels,
       });
+    }
+
+    if (hasCatalogMetadata) {
+      void this.knowledgeCatalogMetadataWriter.writeMetadata(
+        target,
+        metadata?.location || this.bigQueryCredentials.location,
+        actionDescriptor.metadata,
+      );
+    }
+  }
+
+  public async drainMetadataWrites(maxWaitMs?: number): Promise<void> {
+    await this.knowledgeCatalogMetadataWriter.drain(maxWaitMs);
   }
 
   private async getMetadata(target: dataform.ITarget): Promise<TableMetadata> {
@@ -349,21 +441,21 @@ export class BigQueryDbAdapter implements IDbAdapter {
     params?: { [name: string]: any },
     rowLimit?: number,
     byteLimit?: number,
-    location?: string
+    location?: string,
   ): Promise<IExecutionResult> {
     const results = await new Promise<any[]>((resolve, reject) => {
       const allRows = new LimitedResultSet({
         rowLimit,
-        byteLimit
+        byteLimit,
       });
       const stream = this.getClient().createQueryStream({
         query,
         params,
-        location
+        location,
       });
       stream
-        .on("error", e => reject(coerceAsError(e)))
-        .on("data", row => {
+        .on("error", (e) => reject(coerceAsError(e)))
+        .on("data", (row) => {
           if (!allRows.push(row)) {
             stream.end();
           }
@@ -379,7 +471,7 @@ export class BigQueryDbAdapter implements IDbAdapter {
     query: string,
     rowLimit?: number,
     bigqueryOptions?: IBigQueryExecutionOptions,
-    params?: { [name: string]: any }
+    params?: { [name: string]: any },
   ) {
     return {
       query,
@@ -390,7 +482,7 @@ export class BigQueryDbAdapter implements IDbAdapter {
       labels: bigqueryOptions?.labels,
       dryRun: bigqueryOptions?.dryRun,
       reservation: bigqueryOptions?.reservation,
-      params
+      params,
     };
   }
 
@@ -404,7 +496,7 @@ export class BigQueryDbAdapter implements IDbAdapter {
     location?: string,
     jobPrefix?: string,
     dryRun?: boolean,
-    reservation?: string
+    reservation?: string,
   ): Promise<IExecutionResult> {
     let isCancelled = false;
     onCancel?.(() => (isCancelled = true));
@@ -421,10 +513,10 @@ export class BigQueryDbAdapter implements IDbAdapter {
                 location,
                 jobPrefix,
                 dryRun,
-                reservation
+                reservation,
               },
-              params
-            ) as any
+              params,
+            ) as any,
           );
           const resultStream = job[0].getQueryResultsStream();
           return new Promise<IExecutionResult>((resolve, reject) => {
@@ -440,7 +532,7 @@ export class BigQueryDbAdapter implements IDbAdapter {
 
             const results = new LimitedResultSet({
               rowLimit,
-              byteLimit
+              byteLimit,
             });
             resultStream
               .on("error", async (e: IBigQueryError) => {
@@ -463,7 +555,7 @@ export class BigQueryDbAdapter implements IDbAdapter {
                 }
                 reject(e);
               })
-              .on("data", row => {
+              .on("data", (row) => {
                 if (!results.push(row)) {
                   resultStream.end();
                 }
@@ -487,8 +579,8 @@ export class BigQueryDbAdapter implements IDbAdapter {
                         totalBytesProcessed: jobMetadata.statistics.query.totalBytesProcessed
                           ? Long.fromString(jobMetadata.statistics.query.totalBytesProcessed)
                           : Long.ZERO,
-                      }
-                    }
+                      },
+                    },
                   });
                 } catch (e) {
                   reject(e);
@@ -500,7 +592,7 @@ export class BigQueryDbAdapter implements IDbAdapter {
         }
       },
       BIGQUERY_INTERNAL_ERROR_JOB_MAX_ATTEMPTS,
-      e => e.message?.includes("Retrying the job may solve the problem")
+      (e) => e.message?.includes("Retrying the job may solve the problem"),
     );
   }
 }
@@ -512,13 +604,15 @@ function cleanRows(rows: any[]) {
 
   const sampleData = rows[0];
   const fieldsWithBigQueryDates = Object.keys(sampleData).filter(
-    key =>
+    (key) =>
       sampleData[key] &&
       sampleData[key].constructor &&
-      BIGQUERY_DATE_RELATED_FIELDS.includes(sampleData[key].constructor.name)
+      BIGQUERY_DATE_RELATED_FIELDS.includes(sampleData[key].constructor.name),
   );
-  fieldsWithBigQueryDates.forEach(dateField => {
-    rows.forEach(row => (row[dateField] = row[dateField] ? row[dateField].value : row[dateField]));
+  fieldsWithBigQueryDates.forEach((dateField) => {
+    rows.forEach(
+      (row) => (row[dateField] = row[dateField] ? row[dateField].value : row[dateField]),
+    );
   });
   return rows;
 }
@@ -527,11 +621,11 @@ function convertField(field: TableField): dataform.IField {
   const result: dataform.IField = {
     name: field.name,
     flags: field.mode === "REPEATED" ? [dataform.Field.Flag.REPEATED] : [],
-    description: field.description
+    description: field.description,
   };
   if (field.type === "RECORD" || field.type === "STRUCT") {
     result.struct = dataform.Fields.create({
-      fields: field.fields.map(innerField => convertField(innerField))
+      fields: field.fields.map((innerField) => convertField(innerField)),
     });
   } else {
     result.primitive = convertFieldType(field.type);
@@ -549,14 +643,11 @@ function convertFieldType(type: string) {
     case "INT64":
       return dataform.Field.Primitive.INTEGER;
     case "NUMERIC":
-    case "BIGNUMERIC":
       return dataform.Field.Primitive.NUMERIC;
     case "BOOL":
     case "BOOLEAN":
       return dataform.Field.Primitive.BOOLEAN;
     case "STRING":
-    case "JSON":
-    case "INTERVAL":
       return dataform.Field.Primitive.STRING;
     case "DATE":
       return dataform.Field.Primitive.DATE;
@@ -581,15 +672,20 @@ function convertFieldType(type: string) {
   }
 }
 
+/** Whether two column paths have the same segments in the same order. */
+function isSameColumnPath(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((segment, index) => segment === right[index]);
+}
+
 function addDescriptionToMetadata(
   columnDescriptions: dataform.IColumnDescriptor[],
-  metadataArray: TableField[]
+  metadataArray: TableField[],
 ): TableField[] {
   if (!columnDescriptions) {
     return metadataArray;
   }
   const findDescription = (path: string[]) =>
-    columnDescriptions.find(column => column.path.join("") === path.join(""));
+    columnDescriptions.find((column) => isSameColumnPath(column.path ?? [], path));
 
   const mapDescriptionToMetadata = (metadata: TableField, path: string[]) => {
     const description = findDescription(path);
@@ -597,22 +693,22 @@ function addDescriptionToMetadata(
       metadata.description = description.description;
       if (description.bigqueryPolicyTags?.length > 0) {
         metadata.policyTags = {
-          names: description.bigqueryPolicyTags
+          names: description.bigqueryPolicyTags,
         };
       }
     }
 
     if (metadata.fields) {
-      metadata.fields = metadata.fields.map(nestedMetadata =>
-        mapDescriptionToMetadata(nestedMetadata, [...path, nestedMetadata.name])
+      metadata.fields = metadata.fields.map((nestedMetadata) =>
+        mapDescriptionToMetadata(nestedMetadata, [...path, nestedMetadata.name]),
       );
     }
 
     return metadata;
   };
 
-  const newMetadata = metadataArray.map(metaItem =>
-    mapDescriptionToMetadata(metaItem, [metaItem.name])
+  const newMetadata = metadataArray.map((metaItem) =>
+    mapDescriptionToMetadata(metaItem, [metaItem.name]),
   );
   return newMetadata;
 }
@@ -623,7 +719,7 @@ function createBigQueryError(jobMetadata: any): IBigQueryError {
     error.metadata = {
       bigquery: {
         jobId: jobMetadata.jobReference.jobId,
-      }
+      },
     };
   }
   return error;

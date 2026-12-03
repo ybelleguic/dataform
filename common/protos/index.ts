@@ -1,9 +1,15 @@
-import { configure, util } from "protobufjs";
+import { configure, IConversionOptions, util } from "protobufjs";
 
+import {
+  isPlainObject,
+  isProtoMessageInstance,
+  Structs,
+  UnsupportedStructValueError,
+} from "df/common/protos/structs";
 import { google } from "df/protos/ts";
 
 const CONFIGS_PROTO_DOCUMENTATION_URL =
-  "https://dataform-co.github.io/dataform/docs/configs-reference";
+  "https://dataform-co.github.io/dataform/docs/reference/configs";
 const REPORT_ISSUE_URL = "https://github.com/dataform-co/dataform/issues";
 
 /**
@@ -26,23 +32,9 @@ export function isForeignBuffer(candidate: any): boolean {
 
 /**
  * Makes protobufjs encode into plain `Uint8Array`s rather than `Buffer`s when `bufferClass` does
- * not belong to this realm.
- *
- * protobufjs decides once, at load time, whether to encode into a Node `Buffer` or a plain
- * `Uint8Array`, by looking at `global.Buffer`. Since protobufjs 7.6.0 that lookup reads the global
- * directly rather than going through `require("buffer")`, which changes the answer inside the vm2
- * sandbox that the CLI runs Dataform Core in: `require("buffer")` is blocked there, but
- * `global.Buffer` resolves to the *host* class, reachable through vm2's membrane.
- *
- * Encoding through that membrane is pathologically slow. Every `Buffer.allocUnsafe`,
- * `Buffer.byteLength` and `buf.utf8Write` call crosses the sandbox boundary, and the buffer that
- * comes back is a proxy whose elements are then read one bridged access at a time. Encoding a
- * graph with ~39k documented columns took ~2.9s that way, against ~80ms when staying inside the
- * sandbox.
- *
- * A `Uint8Array` allocated inside the sandbox never crosses the boundary at all. The encoded bytes
- * are identical either way; only the container type differs. Outside a sandbox this is a no-op, so
- * the host keeps protobufjs's native `Buffer` fast paths.
+ * not belong to this realm. Encoding through a `Buffer` from another realm is very slow, and the
+ * encoded bytes are the same either way. When `Buffer` belongs to this realm this is a no-op, so
+ * protobufjs keeps its native `Buffer` fast paths.
  *
  * See https://github.com/dataform-co/dataform/issues/2298.
  *
@@ -67,10 +59,10 @@ export interface IProtoClass<IProto, Proto> {
   encode(proto: IProto | Proto): { finish(): Uint8Array };
   decode(bytes: Uint8Array): Proto;
 
-  toObject(proto: Proto): { [k: string]: any };
+  toObject(proto: Proto, options?: IConversionOptions): { [k: string]: any };
   fromObject(obj: { [k: string]: any }): Proto;
 
-  verify(obj: any): (string | null);
+  verify(obj: any): string | null;
 
   getTypeUrl(prefix: string): string;
 }
@@ -78,39 +70,10 @@ export interface IProtoClass<IProto, Proto> {
 export enum VerifyProtoErrorBehaviour {
   DEFAULT,
   SUGGEST_REPORTING_TO_DATAFORM_TEAM,
-  SHOW_DOCS_LINK
+  SHOW_DOCS_LINK,
 }
 
-const Struct = google.protobuf.Struct;
-
-// Save references to the original generated methods
-const originalVerify = Struct.verify;
-const originalFromObject = Struct.fromObject;
-
-// Monkey Patching Methods
-Struct.verify = function (object: any) {
-  if (object && typeof object === "object" && !("fields" in object)) {
-    const fields: { [key: string]: any } = {};
-    for (const [k, v] of Object.entries(object)) {
-      fields[k] = unknownToValueShallow(v);
-    }
-    Object.keys(object).forEach(key => delete object[key]);
-    object.fields = fields;
-  }
-  return originalVerify.call(this, object);
-};
-
-Struct.fromObject = function (object: any) {
-  if (object && typeof object === "object" && !("fields" in object)) {
-    const fields: { [key: string]: any } = {};
-    for (const [k, v] of Object.entries(object)) {
-      fields[k] = unknownToValueShallow(v);
-    }
-    Object.keys(object).forEach(key => delete object[key]);
-    object.fields = fields;
-  }
-  return originalFromObject.call(this, object);
-};
+Structs.installNonMutatingProtoHandlers();
 
 // This is a minimalist Typescript equivalent for the validation part of Profobuf's JsonFormat's
 // mergeMessage method:
@@ -120,56 +83,117 @@ Struct.fromObject = function (object: any) {
 // * Other protobuf libraries, such as ProtobufTS, incur significant performance hits.
 // A key downside of using ProtobufJS is that it does not record the expected types of fields,
 // meaning that the type of fields cannot be verified; an int can be confused with a string.
+function isVerifiableObject(value: unknown): boolean {
+  return (
+    Array.isArray(value) ||
+    isPlainObject(value) ||
+    isProtoMessageInstance(value) ||
+    value instanceof Uint8Array ||
+    Boolean(util.Long && value instanceof util.Long)
+  );
+}
+
+function isNestedContainer(value: unknown): value is object {
+  if (!value || typeof value !== "object" || value instanceof google.protobuf.Struct) {
+    return false;
+  }
+  return Array.isArray(value) || isPlainObject(value) || isProtoMessageInstance(value);
+}
+
+function getOwnPropertyValue(target: object, key: string): unknown {
+  if (!Object.prototype.hasOwnProperty.call(target, key)) {
+    return undefined;
+  }
+  return Object.getOwnPropertyDescriptor(target, key)?.value;
+}
+
 export function verifyObjectMatchesProto<Proto>(
   protoType: IProtoClass<any, Proto>,
   object: object,
-  errorBehaviour: VerifyProtoErrorBehaviour = VerifyProtoErrorBehaviour.DEFAULT
+  errorBehaviour: VerifyProtoErrorBehaviour = VerifyProtoErrorBehaviour.DEFAULT,
 ): Proto {
   if (Array.isArray(object)) {
     throw ReferenceError(`Expected a top-level object, but found an array`);
   }
 
-  // Calling fromObject on the object/JSON triggers Struct.fromObject to format Struct plain objects.
+  let normalizedObject: object;
   try {
-    protoType.fromObject(object);
-  } catch {
-    // fromObject may throw TypeError on invalid field types. Ignore it and let checkFields throw formatted ReferenceError.
+    normalizedObject = Structs.normalizeForProtoVerification(protoType, object);
+  } catch (err) {
+    if (err instanceof UnsupportedStructValueError) {
+      throw formatUnexpectedPropertyError(protoType, err.key ?? "", err.valueType, errorBehaviour);
+    }
+    throw err;
   }
-  const proto = protoType.create(object);
-  const protoCastObject = protoType.toObject(proto);
+  // The generated toObject() reads every repeated message element, so null and undefined entries
+  // are rejected before the cast. This runs on every compiled action, so paths are only built
+  // when needed.
+  function checkNoEmptyEntries(container: object, containerPath: string) {
+    if (Array.isArray(container)) {
+      for (let index = 0; index < container.length; index++) {
+        const element = container[index];
+        if (element === null || element === undefined) {
+          throw formatEmptyValueError(protoType, `${containerPath}[${index}]`, errorBehaviour);
+        }
+        if (isNestedContainer(element)) {
+          checkNoEmptyEntries(element, `${containerPath}[${index}]`);
+        }
+      }
+      return;
+    }
+    for (const key of Object.keys(container)) {
+      const value = Reflect.get(container, key);
+      if (value === null) {
+        throw formatEmptyValueError(protoType, key, errorBehaviour);
+      }
+      if (isNestedContainer(value)) {
+        checkNoEmptyEntries(value, key);
+      }
+    }
+  }
+
+  checkNoEmptyEntries(normalizedObject, "");
+  const proto = protoType.create(normalizedObject);
+  const protoCastObject = protoType.toObject(proto, { arrays: true, objects: true });
 
   function checkFields(present: { [k: string]: any }, desired: { [k: string]: any }) {
-    // Only the entries of `present` need to be iterated through as `desired` is guaranteed to be a
-    // strict subset of `present`.
+    // Iterate caller-supplied entries; `protoCastObject` includes defined empty arrays and maps so
+    // valid empty containers match `desired` while unknown keys remain absent.
     Object.entries(present).forEach(([presentKey, presentValue]) => {
-      const desiredValue = desired[presentKey];
-      if (typeof desiredValue !== typeof presentValue) {
-        if (Array.isArray(presentValue) && presentValue.length === 0) {
-          // Empty arrays are assigned to empty proto array fields by ProtobufJS.
-          return;
+      if (presentValue instanceof google.protobuf.Struct) {
+        return;
+      }
+      const desiredValue = getOwnPropertyValue(desired, presentKey);
+      if (presentValue === undefined) {
+        // toObject() copies map entries as they are and leaves unset message fields out, so an
+        // undefined value that was copied is an empty map entry.
+        const isEmptyMapEntry =
+          desiredValue === undefined && Object.prototype.hasOwnProperty.call(desired, presentKey);
+        if (isEmptyMapEntry) {
+          throw formatEmptyValueError(protoType, presentKey, errorBehaviour);
         }
+        return;
+      }
+      if (typeof presentValue === "object" && !isVerifiableObject(presentValue)) {
+        throw formatUnexpectedPropertyError(
+          protoType,
+          presentKey,
+          typeof presentValue,
+          errorBehaviour,
+        );
+      }
+      if (
+        typeof desiredValue !== typeof presentValue ||
+        Array.isArray(desiredValue) !== Array.isArray(presentValue)
+      ) {
         if (!presentValue) {
-          throw ReferenceError(
-            `Unexpected empty value for "${presentKey}".` +
-            maybeGetDocsLinkPrefix(errorBehaviour, protoType)
-          );
+          throw formatEmptyValueError(protoType, presentKey, errorBehaviour);
         }
-        if (typeof presentValue === "object" && Object.keys(presentValue).length === 0) {
-          // Empty objects are assigned to empty object fields by ProtobufJS.
-          return;
-        }
-        if (errorBehaviour === VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM) {
-          throw ReferenceError(
-            `Unexpected property "${presentKey}" for "${protoType
-              .getTypeUrl("")
-              .replace("/", "")}", please report this to the Dataform team at ` +
-            `${REPORT_ISSUE_URL}.`
-          );
-        }
-        throw ReferenceError(
-          `Unexpected property "${presentKey}", or property value type of ` +
-          `"${typeof presentValue}" is incorrect.` +
-          maybeGetDocsLinkPrefix(errorBehaviour, protoType)
+        throw formatUnexpectedPropertyError(
+          protoType,
+          presentKey,
+          typeof presentValue,
+          errorBehaviour,
         );
       }
       if (typeof presentValue === "object") {
@@ -178,13 +202,44 @@ export function verifyObjectMatchesProto<Proto>(
     });
   }
 
-  checkFields(object, protoCastObject);
+  checkFields(normalizedObject, protoCastObject);
   return proto;
+}
+
+function formatEmptyValueError<Proto>(
+  protoType: IProtoClass<any, Proto>,
+  propertyPath: string,
+  errorBehaviour: VerifyProtoErrorBehaviour,
+): ReferenceError {
+  return ReferenceError(
+    `Unexpected empty value for "${propertyPath}".` +
+      maybeGetDocsLinkPrefix(errorBehaviour, protoType),
+  );
+}
+
+function formatUnexpectedPropertyError<Proto>(
+  protoType: IProtoClass<any, Proto>,
+  propertyName: string,
+  propertyType: string,
+  errorBehaviour: VerifyProtoErrorBehaviour,
+): ReferenceError {
+  if (errorBehaviour === VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM) {
+    return ReferenceError(
+      `Unexpected property "${propertyName}" for "${protoType
+        .getTypeUrl("")
+        .replace("/", "")}", please report this to the Dataform team at ` + `${REPORT_ISSUE_URL}.`,
+    );
+  }
+  return ReferenceError(
+    `Unexpected property "${propertyName}", or property value type of ` +
+      `"${propertyType}" is incorrect.` +
+      maybeGetDocsLinkPrefix(errorBehaviour, protoType),
+  );
 }
 
 function maybeGetDocsLinkPrefix<Proto>(
   errorBehaviour: VerifyProtoErrorBehaviour,
-  protoType: IProtoClass<any, Proto>
+  protoType: IProtoClass<any, Proto>,
 ) {
   return errorBehaviour === VerifyProtoErrorBehaviour.SHOW_DOCS_LINK
     ? ` See ${CONFIGS_PROTO_DOCUMENTATION_URL}#${protoType
@@ -197,7 +252,7 @@ function maybeGetDocsLinkPrefix<Proto>(
 
 export function encode64<IProto, Proto>(
   protoType: IProtoClass<IProto, Proto>,
-  value: IProto | Proto = {} as IProto
+  value: IProto | Proto = {} as IProto,
 ): string {
   return toBase64(protoType.encode(protoType.create(value)).finish());
 }
@@ -212,14 +267,14 @@ export function decode64<Proto>(protoType: IProtoClass<any, Proto>, encodedValue
 export function equals<IProto, Proto>(
   protoType: IProtoClass<IProto, Proto>,
   valueA: IProto | Proto,
-  valueB: IProto | Proto
+  valueB: IProto | Proto,
 ): boolean {
   return encode64(protoType, valueA) === encode64(protoType, valueB);
 }
 
 export function deepClone<IProto, Proto>(
   protoType: IProtoClass<IProto, Proto>,
-  value: IProto | Proto
+  value: IProto | Proto,
 ) {
   return protoType.fromObject(protoType.toObject(protoType.create(value)));
 }
@@ -232,28 +287,6 @@ function fromBase64(value: string): Uint8Array {
   const buf = new Uint8Array(util.base64.length(value));
   util.base64.decode(value, buf, 0);
   return buf;
-}
-
-function unknownToValueShallow(raw: unknown): google.protobuf.IValue {
-  if (raw === null || typeof raw === "undefined") {
-    return { nullValue: 0 };
-  }
-  if (typeof raw === "string") {
-    return { stringValue: raw };
-  }
-  if (typeof raw === "number") {
-    return { numberValue: raw };
-  }
-  if (typeof raw === "boolean") {
-    return { boolValue: raw };
-  }
-  if (Array.isArray(raw)) {
-    return { listValue: { values: raw.map(unknownToValueShallow) } };
-  }
-  if (typeof raw === "object") {
-    return { structValue: raw as any };
-  }
-  throw new Error(`Unsupported value: ${raw}`);
 }
 
 export function unknownToValue(raw: unknown): google.protobuf.IValue {
@@ -276,9 +309,9 @@ export function unknownToValue(raw: unknown): google.protobuf.IValue {
     return {
       structValue: {
         fields: Object.fromEntries(
-          Object.entries(raw).map(([key, value]) => [key, unknownToValue(value)])
-        )
-      }
+          Object.entries(raw).map(([key, value]) => [key, unknownToValue(value)]),
+        ),
+      },
     };
   }
   throw new Error(`Unsupported value: ${raw}`);

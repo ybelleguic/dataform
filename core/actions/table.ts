@@ -3,36 +3,38 @@ import {
   ActionBuilder,
   checkConfigAdditionalOptionsOverlap,
   ILegacyBigQueryOptions,
+  ILegacyTableAssertions,
   ILegacyTableConfig,
   LegacyConfigConverter,
-  TableType
+  TableType,
 } from "df/core/actions";
-import { Assertion } from "df/core/actions/assertion";
 import { IncrementalTable } from "df/core/actions/incremental_table";
+import {
+  validateLakehouseBigQueryOptions,
+  validateLakehouseColumns,
+  validateLakehouseConfig,
+  validateLakehouseTarget,
+} from "df/core/actions/lakehouse";
 import { View } from "df/core/actions/view";
 import { ColumnDescriptors } from "df/core/column_descriptors";
-import {
-  Contextable,
-  ITableContext,
-  JitContextable,
-  Resolvable,
-} from "df/core/contextables";
+import { Contextable, ITableContext, JitContextable, Resolvable } from "df/core/contextables";
 import * as Path from "df/core/path";
 import { Session } from "df/core/session";
 import {
   actionConfigToCompiledGraphTarget,
   checkAssertionsForDependency,
   checkExcessProperties,
+  configTargetToCompiledGraphTarget,
   getConnectionForIcebergTable,
   getEffectiveBucketName,
   getEffectiveTableFolderRoot,
   getEffectiveTableFolderSubpath,
   getFileFormatValueForIcebergTable,
   getStorageUriForIcebergTable,
-  nativeRequire,
-  resolvableAsActionConfigTarget,
+  requireActionsConfigFile,
   resolvableAsTarget,
   resolveActionsConfigFilename,
+  setActionJobLabels,
   strictKeysOf,
   toResolvable,
   validateConnectionFormat,
@@ -48,10 +50,12 @@ export type JitTableResult = string | dataform.IJitTableResult;
 /**
  * Tables are the fundamental building block for storing data when using Dataform. Dataform compiles
  * your Dataform core code into SQL, executes the SQL code, and creates your defined tables in
- * BigQuery.
+ * BigQuery. When [lineage emission](../lineage.md) is enabled, executing a table action emits
+ * OpenLineage `RunEvent`s (`actionType: "TABLE"`) to Knowledge Catalog Lineage with the table's
+ * `dependencyTargets` as `inputs` and the table target as `outputs` on `COMPLETE`.
  *
  * You can create tables in the following ways. Available config options are defined in
- * [TableConfig](configs#dataform-ActionConfig-TableConfig), and are shared across all the
+ * [TableConfig](configs.md#dataform-ActionConfig-TableConfig), and are shared across all the
  * following ways of creating tables.
  *
  * **Using a SQLX file:**
@@ -111,12 +115,8 @@ export class Table extends ActionBuilder<dataform.Table> {
     type: "table",
     enumType: dataform.TableType.TABLE,
     disabled: false,
-    tags: []
+    tags: [],
   });
-
-  /** @hidden */
-  private uniqueKeyAssertions: Assertion[] = [];
-  private rowConditionsAssertion: Assertion;
 
   /** @hidden */
   private unverifiedConfig: any;
@@ -133,20 +133,34 @@ export class Table extends ActionBuilder<dataform.Table> {
     if (!unverifiedConfig) {
       return;
     }
+    const hasDatasetOrSchema = Boolean(unverifiedConfig.dataset || unverifiedConfig.schema);
     const config = this.verifyConfig(unverifiedConfig);
 
     if (!config.name) {
       config.name = Path.basename(config.filename);
     }
-    const target = actionConfigToCompiledGraphTarget(config);
-    this.proto.target = this.applySessionToTarget(target, session.projectConfig, config.filename, {
-      validateTarget: true
+    const fileName = configPath
+      ? resolveActionsConfigFilename(config.filename, configPath)
+      : config.filename;
+    this.isLakehouseTarget = validateLakehouseConfig(session, config, fileName, hasDatasetOrSchema);
+    const target = actionConfigToCompiledGraphTarget(
+      config,
+      session.projectConfig?.defaultLakehouseConfig,
+    );
+    this.proto.target = this.applySessionToTarget(target, session.projectConfig, fileName, {
+      validateTarget: true,
     });
-    this.proto.canonicalTarget = this.applySessionToTarget(target, session.canonicalProjectConfig);
+    this.proto.canonicalTarget = this.applySessionToTarget(
+      actionConfigToCompiledGraphTarget(
+        config,
+        session.canonicalProjectConfig?.defaultLakehouseConfig,
+      ),
+      session.canonicalProjectConfig,
+    );
 
     if (configPath) {
-      config.filename = resolveActionsConfigFilename(config.filename, configPath);
-      this.query(nativeRequire(config.filename).query);
+      config.filename = fileName;
+      this.query(requireActionsConfigFile(config.filename, session, "sql").query);
     }
     if (config.filename) {
       this.proto.fileName = config.filename;
@@ -156,7 +170,14 @@ export class Table extends ActionBuilder<dataform.Table> {
       this.setDependOnDependencyAssertions(config.dependOnDependencyAssertions);
     }
     if (config.dependencyTargets) {
-      this.dependencies(config.dependencyTargets);
+      this.dependencies(
+        config.dependencyTargets.map((dependencyTarget) =>
+          configTargetToCompiledGraphTarget(
+            dataform.ActionConfig.Target.create(dependencyTarget),
+            session.projectConfig?.defaultLakehouseConfig,
+          ),
+        ),
+      );
     }
     if (config.hermetic !== undefined) {
       this.hermetic(config.hermetic);
@@ -178,13 +199,17 @@ export class Table extends ActionBuilder<dataform.Table> {
     }
     if (config.columns?.length) {
       this.columns(
-        config.columns.map(columnDescriptor =>
-          dataform.ActionConfig.ColumnDescriptor.create(columnDescriptor)
-        )
+        config.columns.map((columnDescriptor) =>
+          dataform.ActionConfig.ColumnDescriptor.create(columnDescriptor),
+        ),
       );
     }
+    // Must run before `this.applyInlineAssertions(...)` so built-in assertions inherit the resolved `jobLabels`.
+    setActionJobLabels(this.proto, config.jobLabels, this.session);
     if (config.assertions) {
-      this.assertions(dataform.ActionConfig.TableAssertionsConfig.create(config.assertions));
+      this.applyInlineAssertions(
+        dataform.ActionConfig.TableAssertionsConfig.create(config.assertions),
+      );
     }
     if (config.preOperations) {
       this.preOps(config.preOperations);
@@ -199,20 +224,36 @@ export class Table extends ActionBuilder<dataform.Table> {
       partitionExpirationDays: config.partitionExpirationDays,
       requirePartitionFilter: config.requirePartitionFilter,
       additionalOptions: config.additionalOptions,
-      preserveGovernanceControls: config.preserveGovernanceControls ?? session.projectConfig.preserveGovernanceControls ?? false,
-      ...(config.iceberg ? {
-        connection: getConnectionForIcebergTable(
-          config.iceberg.connection,
-          session.projectConfig.defaultIcebergConfig?.connection
-        ),
-        fileFormat: getFileFormatValueForIcebergTable(config.iceberg.fileFormat?.toString()),
-        tableFormat: dataform.TableFormat.ICEBERG,
-        storageUri: getStorageUriForIcebergTable(
-          getEffectiveBucketName(session.projectConfig.defaultIcebergConfig?.bucketName, config.iceberg.bucketName),
-          getEffectiveTableFolderRoot(session.projectConfig.defaultIcebergConfig?.tableFolderRoot, config.iceberg.tableFolderRoot),
-          getEffectiveTableFolderSubpath(this.proto.target.schema, this.proto.target.name, session.projectConfig.defaultIcebergConfig?.tableFolderSubpath, config.iceberg.tableFolderSubpath),
-        ),
-      } : {}),
+      preserveGovernanceControls:
+        config.preserveGovernanceControls ??
+        session.projectConfig.preserveGovernanceControls ??
+        false,
+      ...(config.iceberg && !config.lakehouse
+        ? {
+            connection: getConnectionForIcebergTable(
+              config.iceberg.connection,
+              session.projectConfig.defaultIcebergConfig?.connection,
+            ),
+            fileFormat: getFileFormatValueForIcebergTable(config.iceberg.fileFormat),
+            tableFormat: dataform.TableFormat.ICEBERG,
+            storageUri: getStorageUriForIcebergTable(
+              getEffectiveBucketName(
+                session.projectConfig.defaultIcebergConfig?.bucketName,
+                config.iceberg.bucketName,
+              ),
+              getEffectiveTableFolderRoot(
+                session.projectConfig.defaultIcebergConfig?.tableFolderRoot,
+                config.iceberg.tableFolderRoot,
+              ),
+              getEffectiveTableFolderSubpath(
+                this.proto.target.schema,
+                this.proto.target.name,
+                session.projectConfig.defaultIcebergConfig?.tableFolderSubpath,
+                config.iceberg.tableFolderSubpath,
+              ),
+            ),
+          }
+        : {}),
     });
 
     if (config.reservation) {
@@ -230,7 +271,7 @@ export class Table extends ActionBuilder<dataform.Table> {
    * Deprecated in favor of action type can being set in the configs passed to action constructor
    * functions, for example `publish("name", { type: "table" })`.
    */
-  public type(type: TableType) {
+  public type(type: TableType): this | undefined {
     let newAction: View | IncrementalTable;
     switch (type) {
       case "table":
@@ -239,14 +280,14 @@ export class Table extends ActionBuilder<dataform.Table> {
         newAction = new IncrementalTable(
           this.session,
           { ...this.unverifiedConfig, type: "incremental" },
-          this.configPath
+          this.configPath,
         );
         break;
       case "view":
         newAction = new View(
           this.session,
           { ...this.unverifiedConfig, type: "view" },
-          this.configPath
+          this.configPath,
         );
         break;
       default:
@@ -255,7 +296,7 @@ export class Table extends ActionBuilder<dataform.Table> {
     const existingAction = this.session.actions.indexOf(this);
     if (existingAction === -1) {
       throw Error(
-        "Expected pre-existing action, but none found. Please report this to the Dataform team."
+        "Expected pre-existing action, but none found. Please report this to the Dataform team.",
       );
     }
     this.session.actions[existingAction] = newAction;
@@ -264,7 +305,7 @@ export class Table extends ActionBuilder<dataform.Table> {
   /**
    * Sets the query to generate the table from.
    */
-  public query(query: Contextable<ITableContext, string>) {
+  public query(query: Contextable<ITableContext, string>): this {
     this.contextableQuery = query;
     return this;
   }
@@ -279,7 +320,8 @@ export class Table extends ActionBuilder<dataform.Table> {
     if (!this.proto.actionDescriptor) {
       this.proto.actionDescriptor = {};
     }
-    this.proto.actionDescriptor.compilationMode = dataform.ActionCompilationMode.ACTION_COMPILATION_MODE_JIT;
+    this.proto.actionDescriptor.compilationMode =
+      dataform.ActionCompilationMode.ACTION_COMPILATION_MODE_JIT;
     this.contextableJitCode = jitCode;
     return this;
   }
@@ -298,7 +340,7 @@ export class Table extends ActionBuilder<dataform.Table> {
    *   .postOps(ctx => `REVOKE \`roles/bigquery.dataViewer\` ON TABLE ${ctx.ref("other_table")} TO "group:automation@example.com"`)
    * ```
    */
-  public preOps(pres: Contextable<ITableContext, string | string[]>) {
+  public preOps(pres: Contextable<ITableContext, string | string[]>): this {
     this.contextablePreOps.push(pres);
     return this;
   }
@@ -317,33 +359,32 @@ export class Table extends ActionBuilder<dataform.Table> {
    *   .postOps(ctx => `REVOKE \`roles/bigquery.dataViewer\` ON TABLE ${ctx.ref("other_table")} TO "group:automation@example.com"`)
    * ```
    */
-  public postOps(posts: Contextable<ITableContext, string | string[]>) {
+  public postOps(posts: Contextable<ITableContext, string | string[]>): this {
     this.contextablePostOps.push(posts);
     return this;
   }
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.disabled](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.disabled](configs.md#dataform-ActionConfig-TableConfig).
    *
    * If called with `true`, this action is not executed. The action can still be depended upon.
    * Useful for temporarily turning off broken actions.
    */
-  public disabled(disabled = true) {
+  public disabled(disabled = true): this {
     this.proto.disabled = disabled;
-    this.uniqueKeyAssertions.forEach(assertion => assertion.disabled(disabled));
-    this.rowConditionsAssertion?.disabled(disabled);
+    this.setInlineAssertionsDisabled(disabled);
     return this;
   }
 
   /**
    * @deprecated Deprecated in favor of options available directly on
-   * [TableConfig](configs#dataform-ActionConfig-TableConfig). For example:
+   * [TableConfig](configs.md#dataform-ActionConfig-TableConfig). For example:
    * `publish("name", { type: "table", partitionBy: "column" }`).
    *
    * Sets bigquery options for the action.
    */
-  public bigquery(bigquery: dataform.IBigQueryOptions) {
+  public bigquery(bigquery: dataform.IBigQueryOptions): this {
     if (!!bigquery.labels && Object.keys(bigquery.labels).length > 0) {
       if (!this.proto.actionDescriptor) {
         this.proto.actionDescriptor = {};
@@ -360,13 +401,13 @@ export class Table extends ActionBuilder<dataform.Table> {
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.dependencies](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.dependencies](configs.md#dataform-ActionConfig-TableConfig).
    *
    * Sets dependencies of the table.
    */
-  public dependencies(value: Resolvable | Resolvable[]) {
+  public dependencies(value: Resolvable | Resolvable[]): this {
     const newDependencies = Array.isArray(value) ? value : [value];
-    newDependencies.forEach(resolvable => {
+    newDependencies.forEach((resolvable) => {
       const dependencyTarget = checkAssertionsForDependency(this, resolvable);
       if (!!dependencyTarget) {
         this.proto.dependencyTargets.push(dependencyTarget);
@@ -377,13 +418,13 @@ export class Table extends ActionBuilder<dataform.Table> {
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.hermetic](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.hermetic](configs.md#dataform-ActionConfig-TableConfig).
    *
    * If true, this indicates that the action only depends on data from explicitly-declared
    * dependencies. Otherwise if false, it indicates that the  action depends on data from a source
    * which has not been declared as a dependency.
    */
-  public hermetic(hermetic: boolean) {
+  public hermetic(hermetic: boolean): void {
     this.proto.hermeticity = hermetic
       ? dataform.ActionHermeticity.HERMETIC
       : dataform.ActionHermeticity.NON_HERMETIC;
@@ -391,27 +432,26 @@ export class Table extends ActionBuilder<dataform.Table> {
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.tags](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.tags](configs.md#dataform-ActionConfig-TableConfig).
    *
    * Sets a list of user-defined tags applied to this action.
    */
-  public tags(value: string | string[]) {
+  public tags(value: string | string[]): this {
     const newTags = typeof value === "string" ? [value] : value;
-    newTags.forEach(t => {
+    newTags.forEach((t) => {
       this.proto.tags.push(t);
     });
-    this.uniqueKeyAssertions.forEach(assertion => assertion.tags(value));
-    this.rowConditionsAssertion?.tags(value);
+    this.addInlineAssertionsTags(value);
     return this;
   }
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.description](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.description](configs.md#dataform-ActionConfig-TableConfig).
    *
    * Sets the description of this assertion.
    */
-  public description(description: string) {
+  public description(description: string): this {
     if (!this.proto.actionDescriptor) {
       this.proto.actionDescriptor = {};
     }
@@ -421,77 +461,96 @@ export class Table extends ActionBuilder<dataform.Table> {
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.columns](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.columns](configs.md#dataform-ActionConfig-TableConfig).
    *
    * Sets the column descriptors of columns in this table.
    */
-  public columns(columns: dataform.ActionConfig.ColumnDescriptor[]) {
+  public columns(columns: dataform.ActionConfig.ColumnDescriptor[]): this {
     if (!this.proto.actionDescriptor) {
       this.proto.actionDescriptor = {};
     }
-    this.proto.actionDescriptor.columns = ColumnDescriptors.mapConfigProtoToCompilationProto(
-      columns
-    );
+    this.proto.actionDescriptor.columns =
+      ColumnDescriptors.mapConfigProtoToCompilationProto(columns);
     return this;
   }
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.project](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.project](configs.md#dataform-ActionConfig-TableConfig).
    *
    * Sets the database (Google Cloud project ID) in which to create the output of this action.
    */
-  public database(database: string) {
-    this.proto.target = this.applySessionToTarget(
-      dataform.Target.create({ ...this.proto.target, database }),
-      this.session.projectConfig,
-      this.proto.fileName,
-      { validateTarget: true }
-    );
+  public database(database: string): this {
+    this.setTargetDatabase(this.proto, database);
+    this.updateInlineAssertionsDatabase(database, this.proto.target);
     return this;
   }
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.dataset](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.dataset](configs.md#dataform-ActionConfig-TableConfig).
    *
    * Sets the schema (BigQuery dataset) in which to create the output of this action.
+   *
+   * If inline assertions are defined on this action, changing the schema also updates their
+   * generated names (to include the new schema) and, unless an assertion dataset or
+   * `defaultAssertionDataset` is configured, their target dataset. Any references to those inline
+   * assertions by generated name (such as `dependencies` or `--actions`) must use the updated name.
    */
-  public schema(schema: string) {
-    this.proto.target = this.applySessionToTarget(
-      dataform.Target.create({ ...this.proto.target, schema }),
-      this.session.projectConfig,
-      this.proto.fileName,
-      { validateTarget: true }
-    );
+  public schema(schema: string): this {
+    if (this.isLakehouseTarget) {
+      this.session.compileError(
+        new Error("Cannot specify both 'lakehouse' and 'dataset'/'schema' on the same action."),
+        this.proto.fileName,
+        this.proto.target,
+      );
+      return this;
+    }
+    this.setTargetSchema(this.proto, schema);
+    this.updateInlineAssertionsSchema(schema, this.proto.target, this.proto.canonicalTarget);
     return this;
   }
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.assertions](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.assertions](configs.md#dataform-ActionConfig-TableConfig).
    *
    * Sets in-line assertions for this table.
-   *
-   * <!-- Note: this both applies in-line assertions, and acts as a method available via the JS API.
-   * Usage of it via the JS API is deprecated, but the way it applies in-line assertions is still
-   * needed -->
    */
-  public assertions(tableAssertionsConfig: dataform.ActionConfig.TableAssertionsConfig): Table {
-    const inlineAssertions = this.generateInlineAssertions(tableAssertionsConfig, this.proto);
-    this.uniqueKeyAssertions = inlineAssertions.uniqueKeyAssertions;
-    this.rowConditionsAssertion = inlineAssertions.rowConditionsAssertion;
+  public assertions(
+    tableAssertionsConfig: dataform.ActionConfig.ITableAssertionsConfig | ILegacyTableAssertions,
+  ): Table {
+    if (!this.checkNoExistingInlineAssertions()) {
+      return this;
+    }
+    return this.applyInlineAssertions(
+      this.normalizeInlineAssertionsConfig(tableAssertionsConfig, this.proto.fileName),
+    );
+  }
+
+  private applyInlineAssertions(
+    tableAssertionsConfig: dataform.ActionConfig.ITableAssertionsConfig,
+  ): Table {
+    if (this.isLakehouseTarget) {
+      this.session.compileError(
+        new Error("Inline assertions are not supported for Lakehouse (4-part) targets"),
+        this.proto.fileName,
+        this.proto.target,
+      );
+      return this;
+    }
+    this.generateInlineAssertions(tableAssertionsConfig, this.proto);
     return this;
   }
 
   /**
    * @deprecated Deprecated in favor of
-   * [TableConfig.dependOnDependencyAssertions](configs#dataform-ActionConfig-TableConfig).
+   * [TableConfig.dependOnDependencyAssertions](configs.md#dataform-ActionConfig-TableConfig).
    *
    * When called with `true`, assertions dependent upon any dependency will be add as dedpendency
    * to this action.
    */
-  public setDependOnDependencyAssertions(dependOnDependencyAssertions: boolean) {
+  public setDependOnDependencyAssertions(dependOnDependencyAssertions: boolean): this {
     this.dependOnDependencyAssertions = dependOnDependencyAssertions;
     return this;
   }
@@ -522,10 +581,26 @@ export class Table extends ActionBuilder<dataform.Table> {
       validateStorageUriFormat(this.proto.bigquery.storageUri);
     }
 
+    if (this.isLakehouseTarget) {
+      validateLakehouseTarget(this.session, this.proto.fileName, this.proto.target);
+      validateLakehouseColumns(
+        this.session,
+        this.proto.actionDescriptor,
+        this.proto.fileName,
+        this.proto.target,
+      );
+      validateLakehouseBigQueryOptions(
+        this.session,
+        this.proto.bigquery,
+        this.proto.fileName,
+        this.proto.target,
+      );
+    }
+
     return verifyObjectMatchesProto(
       dataform.Table,
       this.proto,
-      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM
+      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM,
     );
   }
 
@@ -536,7 +611,7 @@ export class Table extends ActionBuilder<dataform.Table> {
       this.contextableQuery,
       this.contextableWhere,
       this.contextablePostOps,
-      this.contextablePreOps
+      this.contextablePreOps,
     );
 
     if (!this.proto.actionDescriptor) {
@@ -557,7 +632,7 @@ export class Table extends ActionBuilder<dataform.Table> {
       this.proto.incrementalPreOps = this.contextifyOps(this.contextablePreOps, incrementalContext);
       this.proto.incrementalPostOps = this.contextifyOps(
         this.contextablePostOps,
-        incrementalContext
+        incrementalContext,
       );
     }
 
@@ -566,10 +641,10 @@ export class Table extends ActionBuilder<dataform.Table> {
     }
 
     this.proto.preOps = this.contextifyOps(this.contextablePreOps, context).filter(
-      op => !!op.trim()
+      (op) => !!op.trim(),
     );
     this.proto.postOps = this.contextifyOps(this.contextablePostOps, context).filter(
-      op => !!op.trim()
+      (op) => !!op.trim(),
     );
 
     validateQueryString(this.session, this.proto.query, this.proto.fileName);
@@ -579,10 +654,10 @@ export class Table extends ActionBuilder<dataform.Table> {
   /** @hidden */
   private contextifyOps(
     contextableOps: Array<Contextable<ITableContext, string | string[]>>,
-    currentContext: TableContext
+    currentContext: TableContext,
   ) {
     let protoOps: string[] = [];
-    contextableOps.forEach(contextableOp => {
+    contextableOps.forEach((contextableOp) => {
       const appliedOps = currentContext.apply(contextableOp);
       protoOps = protoOps.concat(typeof appliedOps === "string" ? [appliedOps] : appliedOps);
     });
@@ -597,94 +672,79 @@ export class Table extends ActionBuilder<dataform.Table> {
   private verifyConfig(
     // `any` is used here to facilitate the type merging of the legacy table config, which is very
     // different to the new structure.
-    unverifiedConfig: dataform.ActionConfig.TableConfig | ILegacyTableConfig | any
+    unverifiedConfig: dataform.ActionConfig.TableConfig | ILegacyTableConfig | any,
   ): dataform.ActionConfig.TableConfig {
-    // The "type" field only exists on legacy table configs. Here we convert them to the
-    // new format.
+    // The "type" field only exists on legacy table configs.
     if (unverifiedConfig.type) {
       if (unverifiedConfig.type !== "table") {
         throw ReferenceError(
-          `Unexpected type for Table; want "table", got ${unverifiedConfig.type}`
+          `Unexpected type for Table; want "table", got ${unverifiedConfig.type}`,
         );
       }
       delete unverifiedConfig.type;
-      if (unverifiedConfig.dependencies) {
-        unverifiedConfig.dependencyTargets = unverifiedConfig.dependencies.map(
-          (dependency: string | object) => resolvableAsActionConfigTarget(dependency)
-        );
-        delete unverifiedConfig.dependencies;
-      }
-      if (unverifiedConfig.database) {
-        unverifiedConfig.project = unverifiedConfig.database;
-        delete unverifiedConfig.database;
-      }
-      if (unverifiedConfig.schema) {
-        unverifiedConfig.dataset = unverifiedConfig.schema;
-        delete unverifiedConfig.schema;
-      }
-      if (unverifiedConfig.fileName) {
-        unverifiedConfig.filename = unverifiedConfig.fileName;
-        delete unverifiedConfig.fileName;
-      }
-      if (unverifiedConfig.columns) {
-        unverifiedConfig.columns = ColumnDescriptors.mapLegacyObjectToConfigProto(
-          unverifiedConfig.columns as any
-        );
-      }
+    }
+    // Legacy fields are converted to the new format whether or not "type" is set. These are no-ops
+    // for configs already in the new format.
+    this.normalizeLegacyConfigDependencies(unverifiedConfig);
+    this.normalizeLegacyConfigAliases(unverifiedConfig);
+    this.normalizeLegacyConfigInlineAssertions(unverifiedConfig);
+    if (unverifiedConfig.columns) {
+      unverifiedConfig.columns = ColumnDescriptors.normalizeConfigColumns(unverifiedConfig.columns);
+    }
 
-      unverifiedConfig = LegacyConfigConverter.insertLegacyInlineAssertionsToConfigProto(
-        unverifiedConfig
+    unverifiedConfig =
+      LegacyConfigConverter.insertLegacyBigQueryOptionsToConfigProto(unverifiedConfig);
+    if (unverifiedConfig.bigquery) {
+      checkExcessProperties(
+        (e: Error) => {
+          throw e;
+        },
+        unverifiedConfig.bigquery,
+        strictKeysOf<ILegacyBigQueryOptions>()([
+          "partitionBy",
+          "clusterBy",
+          "updatePartitionFilter",
+          "labels",
+          "partitionExpirationDays",
+          "requirePartitionFilter",
+          "additionalOptions",
+          "incrementalPredicates",
+          "iceberg",
+        ]),
+        "BigQuery table config",
       );
-      unverifiedConfig = LegacyConfigConverter.insertLegacyBigQueryOptionsToConfigProto(
-        unverifiedConfig
-      );
-      if (unverifiedConfig.bigquery) {
-        checkExcessProperties(
-          (e: Error) => {
-            throw e;
-          },
-          unverifiedConfig.bigquery,
-          strictKeysOf<ILegacyBigQueryOptions>()([
-            "partitionBy",
-            "clusterBy",
-            "updatePartitionFilter",
-            "labels",
-            "partitionExpirationDays",
-            "requirePartitionFilter",
-            "additionalOptions",
-            "incrementalPredicates",
-            "iceberg"
-          ]),
-          "BigQuery table config"
+    }
+    if (unverifiedConfig.iceberg) {
+      if (
+        typeof unverifiedConfig.iceberg.fileFormat === "string" &&
+        unverifiedConfig.iceberg.fileFormat &&
+        unverifiedConfig.iceberg.fileFormat.toUpperCase() !== "PARQUET"
+      ) {
+        throw new ReferenceError(
+          `Unexpected file format; only "PARQUET" is allowed, got "${unverifiedConfig.iceberg.fileFormat}".`,
         );
-      }
-      if (unverifiedConfig.iceberg) {
-        if (
-          unverifiedConfig.iceberg.fileFormat &&
-          unverifiedConfig.iceberg.fileFormat.toUpperCase() !== 'PARQUET'
-        ) {
-          throw new ReferenceError(
-            `Unexpected file format; only "PARQUET" is allowed, got "${unverifiedConfig.iceberg.fileFormat}".`
-          );
-        }
       }
     }
 
     const config = verifyObjectMatchesProto(
       dataform.ActionConfig.TableConfig,
       unverifiedConfig,
-      VerifyProtoErrorBehaviour.SHOW_DOCS_LINK
+      VerifyProtoErrorBehaviour.SHOW_DOCS_LINK,
     );
 
-    if (!config.partitionBy && (config.partitionExpirationDays || config.requirePartitionFilter)) {
+    if (
+      !config.lakehouse &&
+      !config.partitionBy &&
+      (config.partitionExpirationDays || config.requirePartitionFilter)
+    ) {
       this.session.compileError(
         `requirePartitionFilter/partitionExpirationDays are not valid for non partitioned BigQuery tables`,
         config.filename,
         dataform.Target.create({
           database: config.project,
           schema: config.dataset,
-          name: config.name
-        })
+          name: config.name,
+        }),
       );
     }
 
@@ -700,7 +760,10 @@ export class Table extends ActionBuilder<dataform.Table> {
  * @hidden
  */
 export class TableContext implements ITableContext {
-  constructor(private table: Table, private isIncremental = false) { }
+  constructor(
+    private table: Table,
+    private isIncremental = false,
+  ) {}
 
   public self(): string {
     return this.resolve(this.table.getTarget());
@@ -712,7 +775,7 @@ export class TableContext implements ITableContext {
 
   public ref(ref: Resolvable | string[], ...rest: string[]): string {
     ref = toResolvable(ref, rest);
-    if (!resolvableAsTarget(ref)) {
+    if (!resolvableAsTarget(ref, this.table.session.projectConfig?.defaultLakehouseConfig)) {
       this.table.session.compileError(new Error(`Action name is not specified`));
       return "";
     }
@@ -725,7 +788,7 @@ export class TableContext implements ITableContext {
   }
 
   public schema(): string {
-    return this.table.session.finalizeSchema(this.table.getTarget().schema);
+    return this.table.finalizeSchema(this.table.getTarget().schema);
   }
 
   public database(): string {
@@ -793,4 +856,3 @@ export class TableContext implements ITableContext {
     return "";
   }
 }
-
