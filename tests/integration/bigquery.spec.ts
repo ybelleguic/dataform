@@ -3,12 +3,14 @@ import { expect } from "chai";
 import * as dfapi from "df/cli/api";
 import { BigQueryDbAdapter } from "df/cli/api/dbadapters/bigquery";
 import { ExecutionSql } from "df/cli/api/dbadapters/execution_sql";
+import { CREDENTIALS_PATH } from "df/cli/index_test_base";
 import { dataform } from "df/protos/ts";
 import { suite, test } from "df/testing";
-import { cleanWarehouse, compile } from "df/tests/integration/utils";
+import { integrationSuite } from "df/testing/credentials";
+import { compile } from "df/tests/integration/utils";
 
-suite("@dataform/integration/bigquery", { parallel: true }, () => {
-  const credentials = dfapi.credentials.read("test_credentials/bigquery.json");
+integrationSuite("@dataform/integration/bigquery", { parallel: true }, () => {
+  const credentials = dfapi.credentials.read(CREDENTIALS_PATH);
   const dbadapter = new BigQueryDbAdapter(credentials);
 
   test("run unit tests", async () => {
@@ -21,17 +23,17 @@ suite("@dataform/integration/bigquery", { parallel: true }, () => {
       {
         name: "expected more rows than got",
         successful: false,
-        messages: ["Expected 3 rows, but saw 2 rows."]
+        messages: ["Expected 3 rows, but saw 2 rows."],
       },
       {
         name: "expected fewer columns than got",
         successful: false,
-        messages: ['Expected columns "col1,col2,col3", but saw "col1,col2,col3,col4".']
+        messages: ['Expected columns "col1,col2,col3", but saw "col1,col2,col3,col4".'],
       },
       {
         name: "wrong columns",
         successful: false,
-        messages: ['Expected columns "col1,col2,col3,col4", but saw "col1,col2,col3,col5".']
+        messages: ['Expected columns "col1,col2,col3,col4", but saw "col1,col2,col3,col5".'],
       },
       {
         name: "wrong row contents",
@@ -39,10 +41,10 @@ suite("@dataform/integration/bigquery", { parallel: true }, () => {
         messages: [
           'For row 0 and column "col2": expected "1", but saw "5".',
           'For row 1 and column "col3": expected "6.5", but saw "12".',
-          'For row 2 and column "col1": expected "sup?", but saw "WRONG".'
-        ]
+          'For row 2 and column "col1": expected "sup?", but saw "WRONG".',
+        ],
       },
-      { name: "test a view", successful: true }
+      { name: "test a view", successful: true },
     ]);
   });
 
@@ -55,7 +57,7 @@ suite("@dataform/integration/bigquery", { parallel: true }, () => {
         preOps: ["preop task1", "preop task2"],
         incrementalQuery: "",
         postOps: ["postop task1", "postop task2"],
-        target: { schema: "", name: "", database: "" }
+        target: { schema: "", name: "", database: "" },
       };
 
       const bqadapter = new ExecutionSql({ warehouse: "bigquery" }, "1.4.8");
@@ -66,7 +68,7 @@ suite("@dataform/integration/bigquery", { parallel: true }, () => {
         "preop task1;",
         "preop task2;",
         "postop task1;",
-        "postop task2"
+        "postop task2",
       ]);
 
       const increment = bqadapter
@@ -78,39 +80,36 @@ suite("@dataform/integration/bigquery", { parallel: true }, () => {
         "preop task1;",
         "preop task2;",
         "postop task1;",
-        "postop task2"
+        "postop task2",
       ]);
     });
   });
 
-  test("search", async () => {
-    const compiledGraph = await compile("tests/integration/bigquery_project", "search");
+  suite("executeRaw", { parallel: true }, () => {
+    const fiveRowsQuery = "SELECT x FROM UNNEST(GENERATE_ARRAY(1, 5)) AS x ORDER BY x";
+    const rowValues = (rows: any[]) => rows.map((row) => row.f[0].v);
 
-    // Drop all the tables before we do anything.
-    await cleanWarehouse(compiledGraph, dbadapter);
+    test("returns at most rowLimit rows together with the schema", async () => {
+      const result = await dbadapter.executeRaw(fiveRowsQuery, { rowLimit: 2 });
 
-    // Run the project.
-    const executionGraph = await dfapi.build(
-      compiledGraph,
-      {
-        actions: ["example_view"],
-        includeDependencies: true
-      },
-      dbadapter
-    );
-    const runResult = await dfapi.run(dbadapter, executionGraph).result();
-    expect(dataform.RunResult.ExecutionStatus[runResult.status]).eql(
-      dataform.RunResult.ExecutionStatus[dataform.RunResult.ExecutionStatus.SUCCESSFUL]
-    );
+      expect(rowValues(result.rows)).eql(["1", "2"]);
+      expect(result.schema.map((field) => field.name)).eql(["x"]);
+    });
 
-    const [fullSearch, partialSearch, columnSearch] = await Promise.all([
-      dbadapter.search("df_integration_test_search"),
-      dbadapter.search("test_sear"),
-      dbadapter.search("val")
-    ]);
+    test("returns rowLimit rows when they do not fit in the first page", async () => {
+      // Each row is about 1 MB and a page holds about 10 MB.
+      const largeRowsQuery =
+        "SELECT x, REPEAT('x', 1000000) AS s FROM UNNEST(GENERATE_ARRAY(1, 15)) AS x ORDER BY x";
 
-    expect(fullSearch.length).equals(2);
-    expect(partialSearch.length).equals(2);
-    expect(columnSearch.length).greaterThan(0);
+      const result = await dbadapter.executeRaw(largeRowsQuery, { rowLimit: 12 });
+
+      expect(rowValues(result.rows)).eql(Array.from({ length: 12 }, (_, i) => String(i + 1)));
+    });
+
+    test("returns all rows when rowLimit is unset", async () => {
+      const result = await dbadapter.executeRaw(fiveRowsQuery);
+
+      expect(rowValues(result.rows)).eql(["1", "2", "3", "4", "5"]);
+    });
   });
 });

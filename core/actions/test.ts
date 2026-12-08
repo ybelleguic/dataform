@@ -5,14 +5,15 @@ import { Table } from "df/core/actions/table";
 import { View } from "df/core/actions/view";
 import { Contextable, IActionContext, ITableContext, Resolvable } from "df/core/contextables";
 import { Session } from "df/core/session";
-import { targetStringifier } from "df/core/targets";
+import { targetAsReadableString, targetStringifier } from "df/core/targets";
 import {
   ambiguousActionNameMsg,
   checkExcessProperties,
   resolvableAsTarget,
+  setActionJobLabels,
   strictKeysOf,
   stringifyResolvable,
-  toResolvable
+  toResolvable,
 } from "df/core/utils";
 import { dataform } from "df/protos/ts";
 
@@ -35,10 +36,24 @@ export interface ITestConfig extends INamedConfig {
 
   /** Tags for this test action. */
   tags?: string[];
+
+  /**
+   * Key-value pairs for BigQuery job labels applied to the query job(s) executed for this test
+   * action. Keys that collide with `defaultJobLabels` in `workflow_settings.yaml` override the
+   * default value.
+   */
+  jobLabels?: { [key: string]: string };
 }
 
 /** @hidden */
-const ITestConfigProperties = strictKeysOf<ITestConfig>()(["type", "dataset", "name", "filename", "tags"]);
+const ITestConfigProperties = strictKeysOf<ITestConfig>()([
+  "type",
+  "dataset",
+  "name",
+  "filename",
+  "tags",
+  "jobLabels",
+]);
 
 /**
  * Dataform test actions can be used to write unit tests for your generated SQL
@@ -71,6 +86,16 @@ const ITestConfigProperties = strictKeysOf<ITestConfig>()(["type", "dataset", "n
  * publish("sample_data", { type: "table" }).query("SELECT 1 AS bar")
  * ```
  *
+ * Tests can target `table`, `view` and `incremental` datasets. For an `incremental` dataset, the
+ * test runs its query with `incremental()` set to `false`, which is the full-refresh `SELECT`; the
+ * incremental branch, the `incremental_where` predicate and the insert/merge aren't tested. Refs in
+ * either argument of `when(incremental(), ...)` still need an `input`, because JavaScript evaluates
+ * both arguments.
+ *
+ * In any test, pre/post operations aren't run and `self()`, `name()`, `schema()` and `database()`
+ * return empty strings. Datasets that use JiT compilation, or that define no query, can't be
+ * tested.
+ *
  * Note: When using the Javascript API, methods in this class can be accessed by the returned value.
  * This is where `input` and `expect` come from.
  */
@@ -80,7 +105,7 @@ export class Test extends ActionBuilder<dataform.Test> {
 
   /** @hidden We delay contextification until the final compile step, so hold these here for now. */
   public contextableInputs = new Map<string, Contextable<IActionContext, string>>();
-  private contextableQuery: Contextable<IActionContext, string>; 
+  private contextableQuery: Contextable<IActionContext, string>;
   private testTarget: dataform.ITarget;
 
   /**
@@ -96,6 +121,9 @@ export class Test extends ActionBuilder<dataform.Test> {
     if (config) {
       this.config(config);
     }
+    if (!config?.hasOwnProperty("jobLabels")) {
+      setActionJobLabels(this.proto, undefined, this.session);
+    }
   }
 
   /** @hidden */
@@ -104,7 +132,7 @@ export class Test extends ActionBuilder<dataform.Test> {
       (e: Error) => this.session.compileError(e),
       config,
       ITestConfigProperties,
-      "test config"
+      "test config",
     );
     if (config.name) {
       this.proto.name = config.name;
@@ -114,20 +142,22 @@ export class Test extends ActionBuilder<dataform.Test> {
       this.testTarget = dataform.Target.create(
         this.applySessionToTarget(
           resolvableAsTarget(
-            toResolvable(config.dataset)
-          ), 
-          this.session.projectConfig
-        )
+            toResolvable(config.dataset),
+            this.session.projectConfig?.defaultLakehouseConfig,
+          ),
+          this.session.projectConfig,
+        ),
       );
       const canonicalTestTarget = dataform.Target.create(
         this.applySessionToTarget(
           resolvableAsTarget(
-            toResolvable(config.dataset)
-          ), 
-          this.session.canonicalProjectConfig
-        )
+            toResolvable(config.dataset),
+            this.session.canonicalProjectConfig?.defaultLakehouseConfig,
+          ),
+          this.session.canonicalProjectConfig,
+        ),
       );
-      
+
       // Set the target as the test name, with the tested action database and schema.
       this.proto.target = overrideTargetWithNewName(this.testTarget, this.proto.name);
       this.proto.canonicalTarget = overrideTargetWithNewName(canonicalTestTarget, this.proto.name);
@@ -138,24 +168,43 @@ export class Test extends ActionBuilder<dataform.Test> {
     if (config.tags) {
       this.proto.tags = config.tags;
     }
+    if (config.hasOwnProperty("jobLabels")) {
+      setActionJobLabels(this.proto, config.jobLabels, this.session);
+    }
     return this;
   }
 
   /**
    * Sets the schema (BigQuery dataset) in which to create the output of this action.
    */
-  public dataset(ref: Resolvable) {
+  public dataset(ref: Resolvable): this {
     this.config({ dataset: ref });
+    return this;
+  }
+
+  /**
+   * Sets labels to be applied to BigQuery job(s) executed for this test action.
+   */
+  public jobLabels(jobLabels: { [key: string]: string }): this {
+    this.config({ jobLabels });
     return this;
   }
 
   /**
    * Sets the input query to unit test against.
    */
-  public input(refName: string | string[], contextableQuery: Contextable<IActionContext, string>) {
+  public input(
+    refName: string | string[],
+    contextableQuery: Contextable<IActionContext, string>,
+  ): this {
     this.contextableInputs.set(
-      targetStringifier.stringify(resolvableAsTarget(toResolvable(refName))),
-      contextableQuery
+      targetStringifier.stringify(
+        resolvableAsTarget(
+          toResolvable(refName),
+          this.session.projectConfig?.defaultLakehouseConfig,
+        ),
+      ),
+      contextableQuery,
     );
     return this;
   }
@@ -163,7 +212,7 @@ export class Test extends ActionBuilder<dataform.Test> {
   /**
    * Sets the expected output of the query to being tested against.
    */
-  public expect(contextableQuery: Contextable<IActionContext, string>) {
+  public expect(contextableQuery: Contextable<IActionContext, string>): this {
     this.contextableQuery = contextableQuery;
     return this;
   }
@@ -192,7 +241,7 @@ export class Test extends ActionBuilder<dataform.Test> {
     if (!this.testTarget) {
       this.session.compileError(
         new Error("Tests must operate upon a specified dataset."),
-        this.proto.fileName
+        this.proto.fileName,
       );
       return this.proto;
     } else {
@@ -200,24 +249,35 @@ export class Test extends ActionBuilder<dataform.Test> {
       if (allResolved.length > 1) {
         this.session.compileError(
           new Error(ambiguousActionNameMsg(this.testTarget, allResolved)),
-          this.proto.fileName
+          this.proto.fileName,
         );
         return this.proto;
       }
       const dataset = allResolved.length > 0 ? allResolved[0] : undefined;
-      if (!(dataset && (dataset instanceof Table || dataset instanceof View || dataset instanceof IncrementalTable))) {
+      if (!(
+        dataset &&
+        (dataset instanceof Table || dataset instanceof View || dataset instanceof IncrementalTable)
+      )) {
         this.session.compileError(
           new Error(`Dataset ${stringifyResolvable(this.testTarget)} could not be found.`),
-          this.proto.fileName
+          this.proto.fileName,
         );
         return this.proto;
-      } else if (dataset instanceof IncrementalTable) {
+      }
+      this.isLakehouseTarget = dataset.isLakehouse();
+      if (dataset.contextableQuery == null) {
+        // JiT datasets (and datasets without a query) have no query to test.
         this.session.compileError(
-          new Error("Running tests on incremental datasets is not yet supported."),
-          this.proto.fileName
+          new Error(
+            `Dataset ${targetAsReadableString(dataset.getTarget())} has no query to test. ` +
+              `Datasets that use JiT compilation, or that define no query, can't be tested.`,
+          ),
+          this.proto.fileName,
         );
         return this.proto;
       } else {
+        // RefReplacingContext.incremental() is false, so incremental datasets are tested with their
+        // full-refresh query.
         const refReplacingContext = new RefReplacingContext(testContext);
         this.proto.testQuery = refReplacingContext.apply(dataset.contextableQuery);
       }
@@ -226,22 +286,16 @@ export class Test extends ActionBuilder<dataform.Test> {
 
     // Check if the test query and expected output query are non-empty.
     if (!this.proto.testQuery.trim()) {
-      this.session.compileError(
-        new Error("Test query is empty."),
-        this.proto.fileName
-      );
+      this.session.compileError(new Error("Test query is empty."), this.proto.fileName);
     }
     if (!this.proto.expectedOutputQuery.trim()) {
-      this.session.compileError(
-        new Error("Expected query is empty."),
-        this.proto.fileName
-      );
+      this.session.compileError(new Error("Expected query is empty."), this.proto.fileName);
     }
 
     return verifyObjectMatchesProto(
       dataform.Test,
       this.proto,
-      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM
+      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM,
     );
   }
 }
@@ -275,21 +329,24 @@ class RefReplacingContext implements ITableContext {
   }
 
   public resolve(ref: Resolvable | string[], ...rest: string[]) {
-    const target = resolvableAsTarget(toResolvable(ref, rest));
+    const target = resolvableAsTarget(
+      toResolvable(ref, rest),
+      this.testContext.test.session.projectConfig?.defaultLakehouseConfig,
+    );
     if (!this.testContext.test.contextableInputs.has(targetStringifier.stringify(target))) {
       this.testContext.test.session.compileError(
         new Error(
           `Input for dataset "${JSON.stringify(
-            target
+            target,
           )}" has not been provided. Provided inputs: ${Array.from(
-            this.testContext.test.contextableInputs.keys()
-          ).map(providedTarget => JSON.stringify(providedTarget))}`
-        )
+            this.testContext.test.contextableInputs.keys(),
+          ).map((providedTarget) => JSON.stringify(providedTarget))}`,
+        ),
       );
       return "";
     }
     return `(${this.testContext.apply(
-      this.testContext.test.contextableInputs.get(targetStringifier.stringify(target))
+      this.testContext.test.contextableInputs.get(targetStringifier.stringify(target)),
     )})`;
   }
 
@@ -362,6 +419,6 @@ function overrideTargetWithNewName(target: dataform.ITarget, testName: string): 
   return dataform.Target.create({
     database: target.database,
     schema: target.schema,
-    name: testName
+    name: testName,
   });
 }

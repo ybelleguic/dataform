@@ -1,12 +1,14 @@
 import { default as TarjanGraphConstructor, Graph as TarjanGraph } from "tarjan-graph";
 
-import { encode64, unknownToValue, verifyObjectMatchesProto, VerifyProtoErrorBehaviour } from "df/common/protos";
-import { Action, ActionProto, ILegacyTableConfig, TableType } from "df/core/actions";
-import { AContextable, Assertion, AssertionContext } from "df/core/actions/assertion";
 import {
-  DataPreparation,
-  DataPreparationContext,
-} from "df/core/actions/data_preparation";
+  encode64,
+  unknownToValue,
+  verifyObjectMatchesProto,
+  VerifyProtoErrorBehaviour,
+} from "df/common/protos";
+import { Action, ActionProto, ILegacyTableConfig } from "df/core/actions";
+import { AContextable, Assertion, AssertionContext } from "df/core/actions/assertion";
+import { DataPreparation, DataPreparationContext } from "df/core/actions/data_preparation";
 import { Declaration } from "df/core/actions/declaration";
 import { IncrementalTable } from "df/core/actions/incremental_table";
 import { Notebook } from "df/core/actions/notebook";
@@ -16,19 +18,31 @@ import { Table, TableContext } from "df/core/actions/table";
 import { Test } from "df/core/actions/test";
 import { View } from "df/core/actions/view";
 import { CompilationSql } from "df/core/compilation_sql";
+import { validateSqlxActionBlocks } from "df/core/compilers";
 import { Contextable, IActionContext, ITableContext, Resolvable } from "df/core/contextables";
-import * as Path from "df/core/path";
+import { requireProjectMarkdownFile } from "df/core/project_files";
 import { targetAsReadableString, targetStringifier } from "df/core/targets";
 import * as utils from "df/core/utils";
 import { ResolvableMap, toResolvable } from "df/core/utils";
 import { version as dataformCoreVersion } from "df/core/version";
 import { dataform, google } from "df/protos/ts";
 
-
 const DEFAULT_CONFIG = {
   defaultSchema: "dataform",
-  assertionSchema: "dataform_assertions"
+  assertionSchema: "dataform_assertions",
 };
+
+/** @internal Exported only for `core/main.ts` and repository documentation tooling. */
+export const SESSION_GLOBAL_METHODS = [
+  "publish",
+  "operate",
+  "assert",
+  "declare",
+  "test",
+  "notebook",
+  "getContents",
+  "jitData",
+] as const;
 
 /**
  * Contains methods that are published globally, so can be invoked anywhere in the `/definitions`
@@ -38,8 +52,7 @@ export class Session {
   public rootDir: string;
 
   /**
-   * Stores the Dataform project configuration of the current Dataform project. Can be accessed via
-   * the `dataform` global variable.
+   * Read-only access to the resolved project configuration, including custom variables (`dataform.projectConfig.vars`).
    *
    * Example:
    *
@@ -69,13 +82,13 @@ export class Session {
   // The file of the action currently being compiled by compileGraphChunk.
   // Populated only while an action's callback is running so that errors raised
   // from user code (e.g. failed refs) can be attributed without relying on
-  // getCallerFile(), which is unreliable under vm2's sandbox stack stripping.
+  // getCallerFile().
   private currentActionFile: string | undefined;
 
   constructor(
     rootDir?: string,
     projectConfig?: dataform.ProjectConfig,
-    originalProjectConfig?: dataform.ProjectConfig
+    originalProjectConfig?: dataform.ProjectConfig,
   ) {
     this.init(rootDir, projectConfig, originalProjectConfig);
   }
@@ -83,12 +96,12 @@ export class Session {
   public init(
     rootDir: string,
     projectConfig?: dataform.ProjectConfig,
-    originalProjectConfig?: dataform.ProjectConfig
+    originalProjectConfig?: dataform.ProjectConfig,
   ) {
     this.rootDir = rootDir;
     this.projectConfig = dataform.ProjectConfig.create(projectConfig || DEFAULT_CONFIG);
     this.canonicalProjectConfig = getCanonicalProjectConfig(
-      dataform.ProjectConfig.create(originalProjectConfig || projectConfig || DEFAULT_CONFIG)
+      dataform.ProjectConfig.create(originalProjectConfig || projectConfig || DEFAULT_CONFIG),
     );
     this.actions = [];
     this.tests = [];
@@ -100,28 +113,15 @@ export class Session {
     return new CompilationSql(this.projectConfig, dataformCoreVersion);
   }
 
-  public getContents(filePath: string): string {
-    const callerFile = utils.getCallerFile(this.rootDir);
-    const callerDir = Path.dirName(callerFile);
-    const resolvedPath = Path.join(callerDir,filePath);
-    const absolutePath = Path.separator + Path.normalize(Path.join(this.rootDir, resolvedPath));
-    const rootDir = this.rootDir.endsWith(Path.separator) ? this.rootDir : this.rootDir + Path.separator;
-
-    if (!absolutePath.startsWith(rootDir)){
-      throw new Error(`Cannot read "${filePath}": path resolves outside the project directory.`);
-    }
-
-    let module: any;
-    try {
-      module = utils.nativeRequire(absolutePath);
-    } catch {
-      throw new Error(`Cannot read "${filePath}": file not found.`);
-    }
-
-    if (!module || typeof module.contents !== "string") {
-      throw new Error (`Cannot read "${filePath}": only .md files are supported.`)
-    }
-    return module.contents;
+  /**
+   * Reads a `.md` file inside the project directory (resolved relative to the caller file) and returns its contents as a string for `description` fields.
+   */
+  public getContents(relativeMdPath: string): string {
+    return requireProjectMarkdownFile(
+      utils.getCallerFile(this.rootDir),
+      relativeMdPath,
+      this.rootDir,
+    );
   }
 
   public sqlxAction(actionOptions: {
@@ -135,7 +135,7 @@ export class Session {
         | AssertionContext
         | OperationContext
         | DataPreparationContext
-        | IActionContext
+        | IActionContext,
     ) => string[];
     incrementalWhereContextable: (ctx: ITableContext) => string;
     preOperationsContextable: (ctx: ITableContext) => string[];
@@ -144,43 +144,33 @@ export class Session {
       {
         refName: string[];
         contextable: (ctx: IActionContext) => string;
-      }
+      },
     ];
   }) {
     const { sqlxConfig } = actionOptions;
-    const actionType = sqlxConfig.hasOwnProperty("type") ? sqlxConfig.type : "operations";
-    if (actionOptions.sqlStatementCount > 1 && actionType !== "operations") {
-      this.compileError(
-        "Actions may only contain more than one SQL statement if they are of type 'operations'."
-      );
-    }
-    if (sqlxConfig.hasOwnProperty("protected") && actionType !== "incremental") {
-      this.compileError(
-        "Actions may only specify 'protected: true' if they are of type 'incremental'."
-      );
-    }
-    if (actionOptions.incrementalWhereContextable && actionType !== "incremental") {
-      this.compileError(
-        "Actions may only include incremental_where if they are of type 'incremental'."
-      );
-    }
-    if (actionOptions.inputContextables.length > 0 && actionType !== "test") {
-      this.compileError("Actions may only include input blocks if they are of type 'test'.");
-    }
-    if (actionOptions.preOperationsContextable && !definesDataset(actionType)) {
-      this.compileError("Actions may only include pre_operations if they create a dataset.");
-    }
-    if (actionOptions.postOperationsContextable && !definesDataset(actionType)) {
-      this.compileError("Actions may only include post_operations if they create a dataset.");
-    }
-
-    if (!sqlxConfig.filename) {
+    if (!sqlxConfig.filename && !sqlxConfig.fileName) {
       sqlxConfig.filename = utils.getCallerFile(this.rootDir);
     }
+    const actionType = this.processSqlxConfig(actionOptions);
+
+    validateSqlxActionBlocks(
+      actionType,
+      {
+        sqlStatementCount: actionOptions.sqlStatementCount,
+        hasIncrementalWhere: Boolean(actionOptions.incrementalWhereContextable),
+        hasInputs: actionOptions.inputContextables.length > 0,
+        hasPreOperations: Boolean(actionOptions.preOperationsContextable),
+        hasPostOperations: Boolean(actionOptions.postOperationsContextable),
+        isJit: false,
+      },
+      (msg) => this.compileError(msg),
+    );
 
     switch (actionType) {
       case "view":
-        const view = new View(this, sqlxConfig).query(ctx => actionOptions.sqlContextable(ctx)[0]);
+        const view = new View(this, sqlxConfig).query(
+          (ctx) => actionOptions.sqlContextable(ctx)[0],
+        );
         if (actionOptions.incrementalWhereContextable) {
           view.where(actionOptions.incrementalWhereContextable);
         }
@@ -194,7 +184,7 @@ export class Session {
         break;
       case "incremental":
         const incrementalTable = new IncrementalTable(this, sqlxConfig).query(
-          ctx => actionOptions.sqlContextable(ctx)[0]
+          (ctx) => actionOptions.sqlContextable(ctx)[0],
         );
         if (actionOptions.incrementalWhereContextable) {
           incrementalTable.where(actionOptions.incrementalWhereContextable);
@@ -209,7 +199,7 @@ export class Session {
         break;
       case "table":
         const table = new Table(this, sqlxConfig).query(
-          ctx => actionOptions.sqlContextable(ctx)[0]
+          (ctx) => actionOptions.sqlContextable(ctx)[0],
         );
         if (actionOptions.incrementalWhereContextable) {
           table.where(actionOptions.incrementalWhereContextable);
@@ -224,12 +214,12 @@ export class Session {
         break;
       case "assertion":
         this.actions.push(
-          new Assertion(this, sqlxConfig).query(ctx => actionOptions.sqlContextable(ctx)[0])
+          new Assertion(this, sqlxConfig).query((ctx) => actionOptions.sqlContextable(ctx)[0]),
         );
         break;
       case "dataPreparation":
         const dataPreparation = new DataPreparation(this, sqlxConfig).query(
-          ctx => actionOptions.sqlContextable(ctx)[0]
+          (ctx) => actionOptions.sqlContextable(ctx)[0],
         );
         this.actions.push(dataPreparation);
         break;
@@ -243,7 +233,7 @@ export class Session {
       case "test":
         const testCase = this.test(sqlxConfig.name)
           .config(sqlxConfig)
-          .expect(ctx => actionOptions.sqlContextable(ctx)[0]);
+          .expect((ctx) => actionOptions.sqlContextable(ctx)[0]);
         actionOptions.inputContextables.forEach(({ refName, contextable }) => {
           testCase.input(refName, contextable);
         });
@@ -253,9 +243,75 @@ export class Session {
     }
   }
 
+  public sqlxJitAction(actionOptions: {
+    sqlxConfig: any;
+    jitCode: string;
+    jitCodeByType?: { operations: string; assertion: string; dataset: string };
+    sqlStatementCount?: number;
+    hasIncrementalWhere?: boolean;
+    hasInputs?: boolean;
+    hasPreOperations?: boolean;
+    hasPostOperations?: boolean;
+  }) {
+    const { sqlxConfig } = actionOptions;
+    if (!sqlxConfig.filename && !sqlxConfig.fileName) {
+      sqlxConfig.filename = utils.getCallerFile(this.rootDir);
+    }
+    const actionType = this.processSqlxConfig(actionOptions);
+
+    validateSqlxActionBlocks(
+      actionType,
+      {
+        sqlStatementCount: actionOptions.sqlStatementCount ?? 1,
+        hasIncrementalWhere: Boolean(actionOptions.hasIncrementalWhere),
+        hasInputs: Boolean(actionOptions.hasInputs),
+        hasPreOperations: Boolean(actionOptions.hasPreOperations),
+        hasPostOperations: Boolean(actionOptions.hasPostOperations),
+        isJit: true,
+      },
+      (msg) => this.compileError(msg),
+    );
+
+    const jitConfig = { ...sqlxConfig };
+    delete jitConfig.compilation_mode;
+
+    const resolvedJitCode = actionOptions.jitCodeByType
+      ? actionType === "operations"
+        ? actionOptions.jitCodeByType.operations
+        : actionType === "assertion"
+          ? actionOptions.jitCodeByType.assertion
+          : actionOptions.jitCodeByType.dataset
+      : actionOptions.jitCode;
+
+    switch (actionType) {
+      case "view":
+        const view = new View(this, jitConfig).jitCode(resolvedJitCode);
+        this.actions.push(view);
+        break;
+      case "incremental":
+        const incrementalTable = new IncrementalTable(this, jitConfig).jitCode(resolvedJitCode);
+        this.actions.push(incrementalTable);
+        break;
+      case "table":
+        const table = new Table(this, jitConfig).jitCode(resolvedJitCode);
+        this.actions.push(table);
+        break;
+      case "operations":
+        this.actions.push(new Operation(this, jitConfig).jitCode(resolvedJitCode));
+        break;
+      case "assertion":
+        this.actions.push(new Assertion(this, jitConfig).jitCode(resolvedJitCode));
+        break;
+      default:
+        throw new Error(`Unsupported by JiT compilation mode action type: ${actionType}`);
+    }
+  }
+
   public resolve(ref: Resolvable | string[], ...rest: string[]): string {
     ref = toResolvable(ref, rest);
-    const allResolved = this.indexedActions.find(utils.resolvableAsTarget(ref));
+    const allResolved = this.indexedActions.find(
+      utils.resolvableAsTarget(ref, this.projectConfig?.defaultLakehouseConfig),
+    );
     if (allResolved.length > 1) {
       this.compileError(new Error(utils.ambiguousActionNameMsg(ref, allResolved)));
       return "";
@@ -264,7 +320,7 @@ export class Session {
 
     if (resolved && resolved instanceof Operation && !resolved.getHasOutput()) {
       this.compileError(
-        new Error("Actions cannot resolve operations which do not produce output.")
+        new Error("Actions cannot resolve operations which do not produce output."),
       );
       return "";
     }
@@ -282,7 +338,9 @@ export class Session {
     ...rest: string[]
   ): dataform.ITarget | undefined {
     ref = toResolvable(ref, rest);
-    const allResolved = this.indexedActions.find(utils.resolvableAsTarget(ref));
+    const allResolved = this.indexedActions.find(
+      utils.resolvableAsTarget(ref, this.projectConfig?.defaultLakehouseConfig),
+    );
     if (allResolved.length !== 1) {
       return undefined;
     }
@@ -293,36 +351,33 @@ export class Session {
     if (resolved instanceof Declaration) {
       return resolved.getTarget();
     }
-    const target = resolved.getTarget();
-    return {
-      ...target,
-      database: target.database && this.finalizeDatabase(target.database),
-      schema: this.finalizeSchema(target.schema),
-      name: this.finalizeName(target.name)
-    };
+    return this.finalizeTarget(resolved.getTarget(), { isLakehouse: resolved.isLakehouse() });
   }
 
   /**
-   * Defines a SQL operation.
+   * Creates an `operations` action. Returns an `Operation` builder (`.queries(ctx => ...)`).
    *
    * Available only in the `/definitions` directory.
    *
-   * @see [operation](Operation) for examples on how to use.
+   * @see [operation](operation.md) for examples on how to use.
    */
   public operate(
     name: string,
-    queryOrConfig?:
-      | Contextable<IActionContext, string | string[]>
-      | dataform.ActionConfig.OperationConfig
+    queriesOrConfig?:
+      Contextable<IActionContext, string | string[]> | dataform.ActionConfig.OperationConfig,
   ): Operation {
     const filename = utils.getCallerFile(this.rootDir);
     let operation: Operation;
-    if (!!queryOrConfig && typeof queryOrConfig === "object") {
-      operation = new Operation(this, { name, filename, ...queryOrConfig });
+    if (!!queriesOrConfig && typeof queriesOrConfig === "object") {
+      operation = new Operation(this, {
+        name,
+        ...(!(queriesOrConfig as any).fileName ? { filename } : {}),
+        ...queriesOrConfig,
+      });
     } else {
       operation = new Operation(this, { name, filename });
-      if (queryOrConfig) {
-        operation.queries(queryOrConfig as AContextable<string>);
+      if (queriesOrConfig) {
+        operation.queries(queriesOrConfig as AContextable<string>);
       }
     }
     this.actions.push(operation);
@@ -330,13 +385,13 @@ export class Session {
   }
 
   /**
-   * Creates a table, view, or incremental table.
+   * Creates a `table`, `view` (default if `type` is omitted), or `incremental` action. Returns a `Table`, `View`, or `IncrementalTable` builder (`.query(ctx => ...)`).
    *
    * Available only in the `/definitions` directory.
    *
-   * @see [Operation](Operation) for examples on how to make tables.
-   * @see [View](View) for examples on how to make views.
-   * @see [IncrementalTable](IncrementalTable) for examples on how to make incremental tables.
+   * @see [Table](table.md) for examples on how to make tables.
+   * @see [View](view.md) for examples on how to make views.
+   * @see [IncrementalTable](incrementaltable.md) for examples on how to make incremental tables.
    */
   public publish(
     name: string,
@@ -348,28 +403,34 @@ export class Session {
       | ILegacyTableConfig
       // `any` is used here to facilitate the type merging of legacy table configs, which are very
       // different to the new structures.
-      | any
+      | any,
   ): Table | IncrementalTable | View {
     // In v4, consider replacing publish with separate methods for each action type.
     const filename = utils.getCallerFile(this.rootDir);
     let newTable: Table | IncrementalTable | View = new View(this, {
       type: "view",
       name,
-      filename
+      filename,
     });
     if (!!queryOrConfig) {
       if (typeof queryOrConfig === "object") {
+        const defaultFilename = !queryOrConfig.fileName ? { filename } : {};
         if (queryOrConfig?.type === "view" || queryOrConfig.type === undefined) {
-          newTable = new View(this, { type: "view", name, filename, ...queryOrConfig });
+          newTable = new View(this, { type: "view", name, ...defaultFilename, ...queryOrConfig });
         } else if (queryOrConfig?.type === "incremental") {
           newTable = new IncrementalTable(this, {
             type: "incremental",
             name,
-            filename,
-            ...queryOrConfig
+            ...defaultFilename,
+            ...queryOrConfig,
           });
         } else if (queryOrConfig?.type === "table") {
-          newTable = new Table(this, { type: "table", name, filename, ...queryOrConfig });
+          newTable = new Table(this, {
+            type: "table",
+            name,
+            ...defaultFilename,
+            ...queryOrConfig,
+          });
         } else {
           throw Error(`Unrecognized table type: ${queryOrConfig.type}`);
         }
@@ -383,15 +444,15 @@ export class Session {
   }
 
   /**
-   * Adds a Dataform assertion the compiled graph.
+   * Creates an `assertion` action. Returns an `Assertion` builder (`.query(ctx => ...)`).
    *
    * Available only in the `/definitions` directory.
    *
-   * @see [assertion](Assertion) for examples on how to use.
+   * @see [assertion](assertion.md) for examples on how to use.
    */
   public assert(
     name: string,
-    queryOrConfig?: AContextable<string> | dataform.ActionConfig.AssertionConfig
+    queryOrConfig?: AContextable<string> | dataform.ActionConfig.AssertionConfig,
     // // `any` is used here to facilitate the type merging of legacy declaration configs options,
     // // without breaking typescript consumers of Dataform.
     // | any
@@ -399,7 +460,11 @@ export class Session {
     const filename = utils.getCallerFile(this.rootDir);
     let assertion: Assertion;
     if (!!queryOrConfig && typeof queryOrConfig === "object") {
-      assertion = new Assertion(this, { name, filename, ...queryOrConfig });
+      assertion = new Assertion(this, {
+        name,
+        ...(!(queryOrConfig as any).fileName ? { filename } : {}),
+        ...queryOrConfig,
+      });
     } else {
       assertion = new Assertion(this, { name, filename });
       if (queryOrConfig) {
@@ -411,36 +476,36 @@ export class Session {
   }
 
   /**
-   * Declares the dataset as a Dataform data source.
+   * Declares an external data source (`{ database?, schema?, name, description?, columns? }`).
    *
    * Available only in the `/definitions` directory.
    *
-   * @see [Declaration](Declaration) for examples on how to use.
+   * @see [Declaration](declaration.md) for examples on how to use.
    */
   public declare(
     config:
       | dataform.ActionConfig.DeclarationConfig
       // `any` is used here to facilitate the type merging of legacy declaration configs options,
       // without breaking typescript consumers of Dataform.
-      | any
+      | any,
   ): Declaration {
     // Shallow-clone so verifyConfig's in-place renames/deletes don't mutate a caller-shared object,
     // matching how publish(), operate() and assert() spread their configs.
     const declaration = new Declaration(
       this,
       !!config && typeof config === "object" ? { ...config } : config,
-      utils.getCallerFile(this.rootDir)
+      utils.getCallerFile(this.rootDir),
     );
     this.actions.push(declaration);
     return declaration;
   }
 
   /**
-   * Creates a Test action.
+   * Creates a unit test action (`.dataset(target).input(refName, sql).expect(sql)`).
    *
    * Available only in the `/definitions` directory.
    *
-   * @see [Test](Test) for examples on how to use.
+   * @see [Test](test.md) for examples on how to use.
    *
    * <!-- This doesn't currently support passing of config blocks as the second argument, but it
    * could in the future. -->
@@ -451,16 +516,16 @@ export class Session {
     newTest.session = this;
     newTest.setFilename(utils.getCallerFile(this.rootDir));
     // Add it to global index.
-    this.tests.push(newTest)
+    this.tests.push(newTest);
     return newTest;
   }
 
   /**
-   * Creates a Notebook action.
+   * Creates a `Notebook` action (`{ name?, filename, location?, project?, dependencyTargets?, tags?, disabled?, description? }`).
    *
    * Available only in the `/definitions` directory.
    *
-   * @see [Notebook](Notebook) for examples on how to use.
+   * @see [Notebook](notebook.md) for examples on how to use.
    */
   public notebook(config: dataform.ActionConfig.NotebookConfig): Notebook {
     const configFileName = utils.getCallerFile(this.rootDir);
@@ -469,14 +534,15 @@ export class Session {
     return notebook;
   }
 
-  public jitData(key: string, data: unknown): void {
-
+  /**
+   * Registers structured data in `CompiledGraph.jitData` for Just-in-Time (JiT) compilation workflows.
+   */
+  public jitData(key: string, value: unknown): void {
     if (this.jitContextData.fields[key] !== undefined) {
       throw new Error(`JiT context data with key ${key} already exists.`);
     }
 
-    this.jitContextData.fields[key] = unknownToValue(data);
-
+    this.jitContextData.fields[key] = unknownToValue(value);
   }
   public compileError(err: Error | string, path?: string, actionTarget?: dataform.ITarget) {
     const fileName =
@@ -485,7 +551,7 @@ export class Session {
     const compileError = dataform.CompilationError.create({
       fileName,
       actionName: !!actionTarget ? targetAsReadableString(actionTarget) : undefined,
-      actionTarget
+      actionTarget,
     });
     if (typeof err === "string") {
       compileError.message = err;
@@ -497,15 +563,16 @@ export class Session {
   }
 
   public compile(): dataform.CompiledGraph {
+    const lakehouseCompiledActions = new Set<ActionProto>();
     this.actions.push(...this.tests);
     this.indexedActions = new ResolvableMap(
-      this.actions.map(action => ({ actionTarget: action.getTarget(), value: action }))
+      this.actions.map((action) => ({ actionTarget: action.getTarget(), value: action })),
     );
 
     // defaultLocation is no longer a required parameter to support location auto-selection.
     if (
       !!this.projectConfig.vars &&
-      !Object.values(this.projectConfig.vars).every(value => typeof value === "string")
+      !Object.values(this.projectConfig.vars).every((value) => typeof value === "string")
     ) {
       throw new Error("Custom variables defined in workflow settings can only be strings.");
     }
@@ -514,38 +581,49 @@ export class Session {
       projectConfig: this.projectConfig,
       tables: this.compileGraphChunk(
         this.actions.filter(
-          action =>
-            action instanceof Table || action instanceof View || action instanceof IncrementalTable
-        )
+          (action) =>
+            action instanceof Table || action instanceof View || action instanceof IncrementalTable,
+        ),
+        lakehouseCompiledActions,
       ),
       operations: this.compileGraphChunk(
-        this.actions.filter(action => action instanceof Operation)
+        this.actions.filter((action) => action instanceof Operation),
+        lakehouseCompiledActions,
       ),
       assertions: this.compileGraphChunk(
-        this.actions.filter(action => action instanceof Assertion)
+        this.actions.filter((action) => action instanceof Assertion),
+        lakehouseCompiledActions,
       ),
       declarations: this.compileGraphChunk(
-        this.actions.filter(action => action instanceof Declaration)
+        this.actions.filter((action) => action instanceof Declaration),
+        lakehouseCompiledActions,
       ),
       tests: this.compileGraphChunk(
-        this.actions.filter(action => action instanceof Test)
+        this.actions.filter((action) => action instanceof Test),
+        lakehouseCompiledActions,
       ),
-      notebooks: this.compileGraphChunk(this.actions.filter(action => action instanceof Notebook)),
+      notebooks: this.compileGraphChunk(
+        this.actions.filter((action) => action instanceof Notebook),
+        lakehouseCompiledActions,
+      ),
       dataPreparations: this.compileGraphChunk(
-        this.actions.filter(action => action instanceof DataPreparation)
+        this.actions.filter((action) => action instanceof DataPreparation),
+        lakehouseCompiledActions,
       ),
       propertyGraphs: this.compileGraphChunk(
-        this.actions.filter(action => action instanceof PropertyGraph)
+        this.actions.filter((action) => action instanceof PropertyGraph),
+        lakehouseCompiledActions,
       ),
       graphErrors: this.graphErrors,
       dataformCoreVersion,
-      targets: this.actions.map(action => action.getTarget()),
       jitData: this.jitContextData,
     });
 
     if (this.projectConfig.includeTestsInCompiledGraph) {
       this.addTestsToCompiledGraph(this.actions);
     }
+
+    this.checkPropertyGraphTargetsHaveDataset(compiledGraph.propertyGraphs);
 
     this.fullyQualifyDependencies(
       [].concat(
@@ -555,8 +633,8 @@ export class Session {
         compiledGraph.notebooks,
         compiledGraph.dataPreparations,
         compiledGraph.propertyGraphs,
-        compiledGraph.tests
-      )
+        compiledGraph.tests,
+      ),
     );
 
     this.alterActionName(
@@ -567,12 +645,26 @@ export class Session {
         compiledGraph.notebooks,
         compiledGraph.dataPreparations,
         compiledGraph.propertyGraphs,
-        compiledGraph.tests
+        compiledGraph.tests,
       ),
-      [].concat(compiledGraph.declarations.map(declaration => declaration.target))
+      [].concat(compiledGraph.declarations.map((declaration) => declaration.target)),
+      lakehouseCompiledActions,
     );
 
     this.removeNonUniqueActionsFromCompiledGraph(compiledGraph);
+
+    compiledGraph.targets = []
+      .concat(
+        compiledGraph.tables,
+        compiledGraph.assertions,
+        compiledGraph.operations,
+        compiledGraph.declarations,
+        compiledGraph.notebooks,
+        compiledGraph.dataPreparations,
+        compiledGraph.propertyGraphs,
+        compiledGraph.tests,
+      )
+      .map((action) => action.target);
 
     this.finalizePropertyGraphs();
 
@@ -586,13 +678,13 @@ export class Session {
         compiledGraph.notebooks,
         compiledGraph.dataPreparations,
         compiledGraph.propertyGraphs,
-        compiledGraph.tests
-      )
+        compiledGraph.tests,
+      ),
     );
     verifyObjectMatchesProto(
       dataform.CompiledGraph,
       compiledGraph,
-      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM
+      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM,
     );
     return compiledGraph;
   }
@@ -605,12 +697,28 @@ export class Session {
     return `${database}${this.getDatabaseSuffixWithUnderscore()}`;
   }
 
-  public finalizeSchema(schema: string): string {
+  public finalizeSchema(schema: string, options?: { isLakehouse?: boolean }): string {
+    // 4-part Lakehouse targets ("${catalog}.${namespace}") do not take datasetSuffix.
+    if (options?.isLakehouse) {
+      return schema;
+    }
     return `${schema}${this.getSchemaSuffixWithUnderscore()}`;
   }
 
   public finalizeName(name: string): string {
     return `${this.getTablePrefixWithUnderscore()}${name}`;
+  }
+
+  public finalizeTarget(
+    target: dataform.ITarget,
+    options?: { isLakehouse?: boolean },
+  ): dataform.Target {
+    return dataform.Target.create({
+      ...target,
+      database: target.database ? this.finalizeDatabase(target.database) : undefined,
+      schema: target.schema ? this.finalizeSchema(target.schema, options) : undefined,
+      name: target.name ? this.finalizeName(target.name) : undefined,
+    });
   }
 
   private getDatabaseSuffixWithUnderscore() {
@@ -625,16 +733,19 @@ export class Session {
     return !!this.projectConfig.tablePrefix ? `${this.projectConfig.tablePrefix}_` : "";
   }
 
-  private compileGraphChunk<T>(actions: Action[]): T[] {
+  private compileGraphChunk<T>(actions: Action[], lakehouseCompiledActions: Set<ActionProto>): T[] {
     const compiledChunks: T[] = [];
 
-    actions.forEach(action => {
+    actions.forEach((action) => {
       // Track the action's file so that compileError() called synchronously
       // from within the action's callback (e.g. Session.resolve) can attribute
-      // the error without depending on getCallerFile / the vm2 sandbox stack.
+      // the error without depending on getCallerFile.
       this.currentActionFile = action.getFileName() || undefined;
       try {
         const compiledChunk = action.compile();
+        if (action.isLakehouse()) {
+          lakehouseCompiledActions.add(compiledChunk);
+        }
         compiledChunks.push(compiledChunk as any);
       } catch (e) {
         this.compileError(e, this.currentActionFile, action.getTarget());
@@ -646,8 +757,24 @@ export class Session {
     return compiledChunks;
   }
 
+  // Unlike other actions, property graphs have no fallback for a missing dataset: without one the
+  // generated `CREATE PROPERTY GRAPH` DDL is invalid.
+  private checkPropertyGraphTargetsHaveDataset(propertyGraphs: dataform.IPropertyGraph[]) {
+    propertyGraphs.forEach((propertyGraph) => {
+      if (!propertyGraph.target?.schema) {
+        this.compileError(
+          new Error(
+            "Property graph targets must have a dataset. Set defaultDataset in workflow_settings.yaml or a deployment target in the graph definition.",
+          ),
+          propertyGraph.fileName,
+          propertyGraph.target,
+        );
+      }
+    });
+  }
+
   private fullyQualifyDependencies(actions: ActionProto[]) {
-    actions.forEach(action => {
+    actions.forEach((action) => {
       const fullyQualifiedDependencies: { [name: string]: dataform.ITarget } = {};
       if (action instanceof dataform.Declaration || !action.dependencyTargets) {
         // Declarations cannot have dependencies.
@@ -660,11 +787,11 @@ export class Session {
           this.compileError(
             new Error(
               `Missing dependency detected: Action "${targetAsReadableString(
-                action.target
-              )}" depends on "${utils.stringifyResolvable(dependency)}" which does not exist`
+                action.target,
+              )}" depends on "${utils.stringifyResolvable(dependency)}" which does not exist`,
             ),
             action.fileName,
-            action.target
+            action.target,
           );
         } else if (possibleDeps.length === 1) {
           // We found a single matching target, and fully-qualify it if it's a normal dependency.
@@ -675,10 +802,9 @@ export class Session {
             this.actionAssertionMap
               .find(dependency)
               .forEach(
-                assertion =>
-                (fullyQualifiedDependencies[
-                  targetAsReadableString(assertion.getTarget())
-                ] = assertion.getTarget())
+                (assertion) =>
+                  (fullyQualifiedDependencies[targetAsReadableString(assertion.getTarget())] =
+                    assertion.getTarget()),
               );
           }
         } else {
@@ -686,7 +812,7 @@ export class Session {
           this.compileError(
             new Error(utils.ambiguousActionNameMsg(dependency, possibleDeps)),
             action.fileName,
-            action.target
+            action.target,
           );
         }
       }
@@ -694,7 +820,34 @@ export class Session {
     });
   }
 
-  private alterActionName(actions: ActionProto[], declarationTargets: dataform.ITarget[]) {
+  private processSqlxConfig(actionOptions: { sqlxConfig: any }): string {
+    const { sqlxConfig } = actionOptions;
+
+    if (sqlxConfig.hasOwnProperty("compilation_mode")) {
+      const mode = sqlxConfig.compilation_mode;
+      if (mode !== "jit" && mode !== "aot") {
+        this.compileError(
+          `Invalid compilation_mode "${mode}" in ${sqlxConfig.filename || "sqlx"}; expected "jit" or "aot".`,
+        );
+      }
+      delete sqlxConfig.compilation_mode;
+    }
+
+    const actionType = sqlxConfig.hasOwnProperty("type") ? sqlxConfig.type : "operations";
+    if (sqlxConfig.hasOwnProperty("protected") && actionType !== "incremental") {
+      this.compileError(
+        "Actions may only specify 'protected: true' if they are of type 'incremental'.",
+      );
+    }
+
+    return actionType;
+  }
+
+  private alterActionName(
+    actions: ActionProto[],
+    declarationTargets: dataform.ITarget[],
+    lakehouseCompiledActions: Set<ActionProto>,
+  ) {
     const { tablePrefix, schemaSuffix, databaseSuffix } = this.projectConfig;
 
     if (!tablePrefix && !schemaSuffix && !databaseSuffix) {
@@ -702,23 +855,20 @@ export class Session {
     }
 
     const newTargetByOriginalTarget = new Map<string, dataform.ITarget>();
-    declarationTargets.forEach(declarationTarget =>
+    declarationTargets.forEach((declarationTarget) =>
       newTargetByOriginalTarget.set(
         targetStringifier.stringify(declarationTarget),
-        declarationTarget
-      )
+        declarationTarget,
+      ),
     );
 
-    actions.forEach(action => {
-      newTargetByOriginalTarget.set(targetStringifier.stringify(action.target), {
-        ...action.target,
-        database:
-          action.target.database &&
-          `${action.target.database}${this.getDatabaseSuffixWithUnderscore()}`,
-        schema: `${action.target.schema}${this.getSchemaSuffixWithUnderscore()}`,
-        name: `${this.getTablePrefixWithUnderscore()}${action.target.name}`
+    actions.forEach((action) => {
+      const originalTargetKey = targetStringifier.stringify(action.target);
+      const updatedTarget = this.finalizeTarget(action.target, {
+        isLakehouse: lakehouseCompiledActions.has(action),
       });
-      action.target = newTargetByOriginalTarget.get(targetStringifier.stringify(action.target));
+      newTargetByOriginalTarget.set(originalTargetKey, updatedTarget);
+      action.target = updatedTarget;
     });
 
     // Fix up dependencies in case those dependencies' names have changed.
@@ -730,7 +880,7 @@ export class Session {
       }
       return newTargetByOriginalTarget.get(targetStringifier.stringify(originalTarget));
     };
-    actions.forEach(action => {
+    actions.forEach((action) => {
       if (!(action instanceof dataform.Declaration)) {
         // Declarations cannot have dependencies.
         action.dependencyTargets = (action.dependencyTargets || []).map(getUpdatedTarget);
@@ -744,11 +894,11 @@ export class Session {
 
   private checkTestNameUniqueness(tests: dataform.ITest[]) {
     const allNames: string[] = [];
-    tests.forEach(testProto => {
+    tests.forEach((testProto) => {
       if (allNames.includes(testProto.name)) {
         this.compileError(
           new Error(`Duplicate test name detected: "${testProto.name}"`),
-          testProto.fileName
+          testProto.fileName,
         );
       }
       allNames.push(testProto.name);
@@ -757,30 +907,31 @@ export class Session {
 
   private checkCircularity(actions: ActionProto[]) {
     const allActionsByStringifiedTarget = new Map<string, ActionProto>(
-      actions.map(action => [targetStringifier.stringify(action.target), action])
+      actions.map((action) => [targetStringifier.stringify(action.target), action]),
     );
 
     // Type exports for tarjan-graph are unfortunately wrong, so we have to do this minor hack.
     const tarjanGraph: TarjanGraph = new (TarjanGraphConstructor as any)();
-    actions.forEach(action => {
+    actions.forEach((action) => {
       // Declarations cannot have dependencies.
-      const cleanedDependencies = (action instanceof dataform.Declaration ||
-        !action.dependencyTargets
-        ? []
-        : action.dependencyTargets
+      const cleanedDependencies = (
+        action instanceof dataform.Declaration || !action.dependencyTargets
+          ? []
+          : action.dependencyTargets
       ).filter(
-        dependency => !!allActionsByStringifiedTarget.get(targetStringifier.stringify(dependency))
+        (dependency) =>
+          !!allActionsByStringifiedTarget.get(targetStringifier.stringify(dependency)),
       );
       tarjanGraph.add(
         targetStringifier.stringify(action.target),
-        cleanedDependencies.map(target => targetStringifier.stringify(target))
+        cleanedDependencies.map((target) => targetStringifier.stringify(target)),
       );
     });
     const cycles = tarjanGraph.getCycles();
-    cycles.forEach(cycle => {
+    cycles.forEach((cycle) => {
       const firstActionInCycle = allActionsByStringifiedTarget.get(cycle[0].name);
       const message = `Circular dependency detected in chain: [${cycle
-        .map(vertex => vertex.name)
+        .map((vertex) => vertex.name)
         .join(" > ")} > ${targetAsReadableString(firstActionInCycle.target)}]`;
       this.compileError(new Error(message), firstActionInCycle.fileName, firstActionInCycle.target);
     });
@@ -788,25 +939,27 @@ export class Session {
 
   private addTestsToCompiledGraph(actions: Action[]) {
     actions
-      .filter(action => action instanceof Test)
-      .map(test => test as Test)
-      .forEach(currentTest => {
+      .filter((action) => action instanceof Test)
+      .map((test) => test as Test)
+      .forEach((currentTest) => {
         const testTargets = this.indexedActions.find(currentTest.getTestTarget());
-        testTargets
-          .forEach(action => {
-            if (!(action instanceof Table || action instanceof View)) {
-              this.compileError(
-                new Error(
-                  `Tests are only supported for Tables and Views. Action "${targetAsReadableString(action.getTarget())}" is not a table or view".`
-                ),
-                action.getFileName(),
-                action.getTarget()
-              );
-            }
-          });
-        testTargets
-          .map(action => action as Table | View)
-          .forEach(tableOrViewAction => tableOrViewAction.dependencies(utils.resolvableAsTarget(currentTest.getTarget())));
+        testTargets.forEach((action) => {
+          if (
+            action instanceof Table ||
+            action instanceof View ||
+            action instanceof IncrementalTable
+          ) {
+            action.dependencies(utils.resolvableAsTarget(currentTest.getTarget()));
+            return;
+          }
+          this.compileError(
+            new Error(
+              `Tests are only supported for tables, views and incremental tables. Action "${targetAsReadableString(action.getTarget())}" is not one of these.`,
+            ),
+            action.getFileName(),
+            action.getTarget(),
+          );
+        });
       });
   }
 
@@ -823,7 +976,7 @@ export class Session {
       const allTargets = new Set<string>();
       const nonUniqueTargets = new Set<string>();
 
-      targets.forEach(target => {
+      targets.forEach((target) => {
         if (allTargets.has(targetStringifier.stringify(target))) {
           nonUniqueTargets.add(targetStringifier.stringify(target));
         }
@@ -840,42 +993,42 @@ export class Session {
       compiledGraph.declarations,
       compiledGraph.notebooks,
       compiledGraph.dataPreparations,
-      compiledGraph.propertyGraphs
+      compiledGraph.propertyGraphs,
     );
 
-    const nonUniqueActionsTargets = getNonUniqueTargets(actions.map(action => action.target));
+    const nonUniqueActionsTargets = getNonUniqueTargets(actions.map((action) => action.target));
     const nonUniqueActionsCanonicalTargets = getNonUniqueTargets(
-      actions.map(action => action.canonicalTarget)
+      actions.map((action) => action.canonicalTarget),
     );
 
     const isUniqueAction = (action: ActionProto) => {
       const isNonUniqueTarget = nonUniqueActionsTargets.has(
-        targetStringifier.stringify(action.target)
+        targetStringifier.stringify(action.target),
       );
       const isNonUniqueCanonicalTarget = nonUniqueActionsCanonicalTargets.has(
-        targetStringifier.stringify(action.canonicalTarget)
+        targetStringifier.stringify(action.canonicalTarget),
       );
 
       if (isNonUniqueTarget) {
         this.compileError(
           new Error(
             `Duplicate action name detected. Names within a schema must be unique across tables, declarations, assertions, and operations:\n"${JSON.stringify(
-              action.target
-            )}"`
+              action.target,
+            )}"`,
           ),
           action.fileName,
-          action.target
+          action.target,
         );
       }
       if (isNonUniqueCanonicalTarget) {
         this.compileError(
           new Error(
             `Duplicate canonical target detected. Canonical targets must be unique across tables, declarations, assertions, and operations:\n"${JSON.stringify(
-              action.canonicalTarget
-            )}"`
+              action.canonicalTarget,
+            )}"`,
           ),
           action.fileName,
-          action.target
+          action.target,
         );
       }
 
@@ -892,15 +1045,12 @@ export class Session {
   }
 }
 
-function definesDataset(type: string) {
-  return type === "view" || type === "table" || type === "incremental";
-}
-
 function getCanonicalProjectConfig(originalProjectConfig: dataform.ProjectConfig) {
   return dataform.ProjectConfig.create({
     warehouse: originalProjectConfig.warehouse,
     defaultSchema: originalProjectConfig.defaultSchema,
     defaultDatabase: originalProjectConfig.defaultDatabase,
-    assertionSchema: originalProjectConfig.assertionSchema
+    assertionSchema: originalProjectConfig.assertionSchema,
+    defaultLakehouseConfig: originalProjectConfig.defaultLakehouseConfig,
   });
 }

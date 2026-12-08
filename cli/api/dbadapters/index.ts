@@ -13,7 +13,7 @@ export interface IExecutionResultRaw extends IExecutionResult {
 }
 
 export interface IBigQueryError extends Error {
-  metadata?: dataform.IExecutionMetadata
+  metadata?: dataform.IExecutionMetadata;
 }
 
 export interface IDbClient {
@@ -31,14 +31,17 @@ export interface IDbClient {
         dryRun?: boolean;
         reservation?: string;
       };
-    }
+    },
   ): Promise<IExecutionResult>;
 
   executeRaw(
     statement: string,
     options?: {
       params?: { [name: string]: any };
+      /** Maximum number of rows to return. All rows are returned when unset. */
       rowLimit?: number;
+      /** Maximum number of bytes the query may bill. The query fails above it. */
+      maximumBytesBilled?: number;
       bigquery?: {
         labels?: { [label: string]: string };
         location?: string;
@@ -46,20 +49,19 @@ export interface IDbClient {
         dryRun?: boolean;
         reservation?: string;
       };
-    }
+    },
   ): Promise<IExecutionResultRaw>;
 }
 
 export interface IDbAdapter extends IDbClient {
   evaluate(queryOrAction: QueryOrAction): Promise<dataform.IQueryEvaluation[]>;
 
-  schemas(database: string): Promise<string[]>;
-  createSchema(database: string, schema: string): Promise<void>;
+  schemas(database?: string): Promise<string[]>;
 
   tables(database: string, schema?: string): Promise<dataform.ITableMetadata[]>;
-  search(searchText: string, options?: { limit: number }): Promise<dataform.ITableMetadata[]>;
   table(target: dataform.ITarget): Promise<dataform.ITableMetadata>;
   deleteTable(target: dataform.ITarget): Promise<void>;
 
   setMetadata(action: dataform.IExecutionAction): Promise<void>;
+  drainMetadataWrites?(maxWaitMs?: number): Promise<void>;
 }

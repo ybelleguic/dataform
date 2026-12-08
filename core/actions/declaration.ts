@@ -1,6 +1,11 @@
 import { verifyObjectMatchesProto, VerifyProtoErrorBehaviour } from "df/common/protos";
 import { ActionBuilder } from "df/core/actions";
-import { ColumnDescriptors } from "df/core/column_descriptors";
+import {
+  validateLakehouseColumns,
+  validateLakehouseConfig,
+  validateLakehouseTarget,
+} from "df/core/actions/lakehouse";
+import { ColumnDescriptors, IColumnsDescriptor } from "df/core/column_descriptors";
 import { Session } from "df/core/session";
 import { actionConfigToCompiledGraphTarget } from "df/core/utils";
 import { dataform } from "df/protos/ts";
@@ -11,11 +16,15 @@ import { dataform } from "df/protos/ts";
  * This maintains backwards compatability with older versions.
  * Consider breaking backwards compatability of these in v4.
  */
-interface ILegacyDeclarationConfig extends dataform.ActionConfig.DeclarationConfig {
-  database: string;
-  schema: string;
-  fileName: string;
-  type: string;
+interface ILegacyDeclarationConfig extends Omit<
+  dataform.ActionConfig.IDeclarationConfig,
+  "columns"
+> {
+  columns?: dataform.ActionConfig.IColumnDescriptor[] | IColumnsDescriptor;
+  database?: string;
+  schema?: string;
+  fileName?: string;
+  type?: string;
 }
 
 /**
@@ -30,7 +39,7 @@ interface ILegacyDeclarationConfig extends dataform.ActionConfig.DeclarationConf
  * * Trigger workflow invocations that include all the dependents of an external data source.
  *
  * You can create declarations in the following ways. Available config options are defined in
- * [DeclarationConfig](configs#dataform-ActionConfig-DeclarationConfig), and are shared across all
+ * [DeclarationConfig](configs.md#dataform-ActionConfig-DeclarationConfig), and are shared across all
  * the followiing ways of creating declarations.
  *
  * **Using a SQLX file:**
@@ -77,28 +86,43 @@ export class Declaration extends ActionBuilder<dataform.Declaration> {
       return;
     }
 
-    const config = this.verifyConfig(unverifiedConfig);
+    const hasDatasetOrSchema = Boolean(unverifiedConfig.dataset || unverifiedConfig.schema);
+    const config = this.verifyConfig(unverifiedConfig, filename);
 
     if (!config.name) {
       throw Error("Declarations must have a populated 'name' field.");
     }
 
-    const target = actionConfigToCompiledGraphTarget(config);
-    this.proto.target = this.applySessionToTarget(
-      target,
-      session.projectConfig,
-      config.filename || filename
+    const resolvedFilename = config.filename || filename;
+    this.isLakehouseTarget = validateLakehouseConfig(
+      session,
+      config,
+      resolvedFilename,
+      hasDatasetOrSchema,
     );
-    this.proto.canonicalTarget = this.applySessionToTarget(target, session.canonicalProjectConfig);
+    const target = actionConfigToCompiledGraphTarget(
+      config,
+      session.projectConfig?.defaultLakehouseConfig,
+    );
+    this.proto.target = this.applySessionToTarget(target, session.projectConfig, resolvedFilename, {
+      validateTarget: this.isLakehouseTarget,
+    });
+    this.proto.canonicalTarget = this.applySessionToTarget(
+      actionConfigToCompiledGraphTarget(
+        config,
+        session.canonicalProjectConfig?.defaultLakehouseConfig,
+      ),
+      session.canonicalProjectConfig,
+    );
 
     if (config.description) {
       this.description(config.description);
     }
     if (config.columns?.length) {
       this.columns(
-        config.columns.map(columnDescriptor =>
-          dataform.ActionConfig.ColumnDescriptor.create(columnDescriptor)
-        )
+        config.columns.map((columnDescriptor) =>
+          dataform.ActionConfig.ColumnDescriptor.create(columnDescriptor),
+        ),
       );
     }
     this.proto.fileName = config.filename || filename;
@@ -108,11 +132,11 @@ export class Declaration extends ActionBuilder<dataform.Declaration> {
 
   /**
    * @deprecated Deprecated in favor of
-   * [DeclarationConfig.description](configs#dataform-ActionConfig-DeclarationConfig).
+   * [DeclarationConfig.description](configs.md#dataform-ActionConfig-DeclarationConfig).
    *
    * Sets the description of this assertion.
    */
-  public description(description: string) {
+  public description(description: string): this {
     if (!this.proto.actionDescriptor) {
       this.proto.actionDescriptor = {};
     }
@@ -122,17 +146,16 @@ export class Declaration extends ActionBuilder<dataform.Declaration> {
 
   /**
    * @deprecated Deprecated in favor of
-   * [DeclarationConfig.columns](configs#dataform-ActionConfig-DeclarationConfig).
+   * [DeclarationConfig.columns](configs.md#dataform-ActionConfig-DeclarationConfig).
    *
    * Sets the column descriptors of columns in this table.
    */
-  public columns(columns: dataform.ActionConfig.ColumnDescriptor[]) {
+  public columns(columns: dataform.ActionConfig.ColumnDescriptor[]): this {
     if (!this.proto.actionDescriptor) {
       this.proto.actionDescriptor = {};
     }
-    this.proto.actionDescriptor.columns = ColumnDescriptors.mapConfigProtoToCompilationProto(
-      columns
-    );
+    this.proto.actionDescriptor.columns =
+      ColumnDescriptors.mapConfigProtoToCompilationProto(columns);
     return this;
   }
 
@@ -148,10 +171,19 @@ export class Declaration extends ActionBuilder<dataform.Declaration> {
 
   /** @hidden */
   public compile() {
+    if (this.isLakehouseTarget) {
+      validateLakehouseTarget(this.session, this.proto.fileName, this.proto.target);
+      validateLakehouseColumns(
+        this.session,
+        this.proto.actionDescriptor,
+        this.proto.fileName,
+        this.proto.target,
+      );
+    }
     return verifyObjectMatchesProto(
       dataform.Declaration,
       this.proto,
-      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM
+      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM,
     );
   }
 
@@ -161,30 +193,25 @@ export class Declaration extends ActionBuilder<dataform.Declaration> {
    * converted to the new structure.
    */
   private verifyConfig(
-    unverifiedConfig: ILegacyDeclarationConfig
+    unverifiedConfig: ILegacyDeclarationConfig,
+    fileName?: string,
   ): dataform.ActionConfig.DeclarationConfig {
-    if (unverifiedConfig.database) {
-      unverifiedConfig.project = unverifiedConfig.database;
-      delete unverifiedConfig.database;
-    }
-    if (unverifiedConfig.schema) {
-      unverifiedConfig.dataset = unverifiedConfig.schema;
-      delete unverifiedConfig.schema;
-    }
-    if (unverifiedConfig.columns) {
-      unverifiedConfig.columns = ColumnDescriptors.mapLegacyObjectToConfigProto(
-        unverifiedConfig.columns as any
-      );
-    }
+    const configToVerify: ILegacyDeclarationConfig = {
+      ...unverifiedConfig,
+      ...(unverifiedConfig.columns !== undefined
+        ? { columns: ColumnDescriptors.normalizeConfigColumns(unverifiedConfig.columns) }
+        : {}),
+    };
+    this.normalizeLegacyConfigAliases(configToVerify, fileName);
 
-    if (unverifiedConfig.type) {
-      delete unverifiedConfig.type;
+    if (configToVerify.type) {
+      delete configToVerify.type;
     }
 
     return verifyObjectMatchesProto(
       dataform.ActionConfig.DeclarationConfig,
-      unverifiedConfig,
-      VerifyProtoErrorBehaviour.SHOW_DOCS_LINK
+      configToVerify,
+      VerifyProtoErrorBehaviour.SHOW_DOCS_LINK,
     );
   }
 }
