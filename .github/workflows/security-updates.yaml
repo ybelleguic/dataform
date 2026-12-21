@@ -1,0 +1,85 @@
+name: Security updates
+
+# Updates npm dependencies affected by security advisories to the latest
+# compatible version (at least the fixed version) released at least 21 days ago
+# (see scripts/update_vulnerable_deps) and opens or updates a PR from the
+# deps/security-updates branch. The branch is rewritten when the updates change,
+# so don't push changes to it. The run summary lists the updated packages and
+# the vulnerable ones that are waiting, fixed in other PRs or need a manual
+# update.
+#
+# The branch is pushed and the PR opened with an installation token of the
+# dataform-security-updates GitHub App (repo secrets SECURITY_UPDATES_APP_ID
+# and SECURITY_UPDATES_PRIVATE_KEY; contents and pull requests: read and
+# write). Unlike with the default GITHUB_TOKEN, its pushes and PRs trigger the
+# GitHub Actions workflows.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1-5" # Weekdays at 06:00 UTC.
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: >-
+          Only report vulnerable dependencies and the planned updates in the run
+          summary; don't push or open a PR.
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: security-updates
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Update vulnerable dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # Check out the repo; writes use the GitHub App token.
+    env:
+      BRANCH: deps/security-updates
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Update vulnerable dependencies
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SKIP_BRANCH: ${{ env.BRANCH }}
+        run: |
+          ./scripts/update_vulnerable_deps --summary "${RUNNER_TEMP}/summary.md"
+          cat "${RUNNER_TEMP}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+          git diff --stat
+
+      - name: Create a GitHub App token
+        id: app-token
+        if: env.DRY_RUN != 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.SECURITY_UPDATES_APP_ID }}
+          private-key: ${{ secrets.SECURITY_UPDATES_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open, update or close the PR
+        if: env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: >-
+          ./scripts/update_bot_pr --branch "${BRANCH}"
+          --title "Update vulnerable npm dependencies"
+          --body-file "${RUNNER_TEMP}/summary.md"
+          --close-comment "No dependency updates are needed any more; closing."
+          pnpm-workspace.yaml pnpm-lock.yaml

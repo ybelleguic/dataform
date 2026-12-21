@@ -1,6 +1,9 @@
 set -e
+# The file contains a token, so only its owner may read it. The permissions are
+# set before the token is written, also for a file that already exists.
+touch ~/.npmrc
+chmod 600 ~/.npmrc
 cat > ~/.npmrc <<EOL
-//registry.npmjs.org/:_authToken=$NPM_TOKEN
 registry=https://us-npm.pkg.dev/artifact-foundry-prod/npm-3p-trusted/
 //us-npm.pkg.dev/artifact-foundry-prod/npm-3p-trusted/:always-auth=true
 //us-npm.pkg.dev/artifact-foundry-prod/npm-3p-trusted/:_authToken=${REPO_TOKEN}

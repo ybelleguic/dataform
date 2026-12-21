@@ -1,4 +1,17 @@
+import { AsyncLocalStorage } from "async_hooks";
+
 import { IRunContext, IRunResult, Runner, Suite } from "df/testing";
+
+const testExecutionScopeStorage = new AsyncLocalStorage<symbol>();
+
+/**
+ * Returns a unique token identifying the currently executing test attempt (covering its
+ * `beforeEach` hooks, body, and `afterEach` hooks), or `undefined` outside a test execution
+ * (e.g. in suite-level `before` / `after` hooks).
+ */
+export function getCurrentTestExecutionScope(): symbol | undefined {
+  return testExecutionScopeStorage.getStore();
+}
 
 interface ITestOptions {
   name: string;
@@ -10,12 +23,12 @@ export function test(name: string | ITestOptions, fn: (ctx?: ITestOptions) => vo
 export function test(
   name: string,
   options: Omit<ITestOptions, "name">,
-  fn: (ctx?: ITestOptions) => void
+  fn: (ctx?: ITestOptions) => void,
 ): void;
 export function test(
   nameOrOptions: ITestOptions | string,
   optionsOrFn: Omit<ITestOptions, "name"> | (() => void),
-  fn?: () => void
+  fn?: () => void,
 ): void {
   const newTest = Test.create(nameOrOptions, optionsOrFn, fn);
   if (Suite.globalStack.length > 0) {
@@ -31,7 +44,7 @@ export class Test {
   public static create(
     nameOrOptions: ITestOptions | string,
     optionsOrFn: Omit<ITestOptions, "name"> | (() => void),
-    fn?: () => void
+    fn?: () => void,
   ) {
     let options: ITestOptions =
       typeof nameOrOptions === "string" ? { name: nameOrOptions } : { ...nameOrOptions };
@@ -43,7 +56,10 @@ export class Test {
     return new Test(options, fn);
   }
 
-  constructor(public readonly options: ITestOptions, private readonly fn: () => any) {}
+  constructor(
+    public readonly options: ITestOptions,
+    private readonly fn: () => any,
+  ) {}
 
   public async run(ctx: IRunContext) {
     const path = [...ctx.path, this.options.name];
@@ -53,18 +69,19 @@ export class Test {
     const retries = this.options.retries || 0;
     let lastResult: IRunResult;
     for (let i = 0; i <= retries; i++) {
-      let timer: NodeJS.Timer;
+      let timer: NodeJS.Timeout;
       const timeout = this.options.timeout || Test.DEFAULT_TIMEOUT_MILLIS;
       const result: IRunResult = {
         path,
-        outcome: "failed"
+        outcome: "failed",
       };
       try {
+        const executionScope = Symbol(path.join(" > "));
         await Promise.race([
-          (async () => {
+          testExecutionScopeStorage.run(executionScope, async () => {
             const hookCtx = {
               ...ctx,
-              path
+              path,
             };
             for (const beforeEach of ctx.beforeEaches) {
               await beforeEach.run(hookCtx);
@@ -78,13 +95,13 @@ export class Test {
                 await afterEach.run(hookCtx);
               }
             }
-          })(),
+          }),
           new Promise((_, reject) => {
             timer = setTimeout(() => {
               result.outcome = "timeout";
               reject(new Error(`Timed out (${timeout}ms).`));
             }, timeout);
-          })
+          }),
         ]);
         result.outcome = "passed";
       } catch (e) {

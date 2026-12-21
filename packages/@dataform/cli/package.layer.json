@@ -1,5 +1,8 @@
 {
   "bin": {
     "dataform": "bundle.js"
+  },
+  "engines": {
+    "node": ">=24.15.0"
   }
 }

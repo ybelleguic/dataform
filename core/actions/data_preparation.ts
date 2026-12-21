@@ -9,11 +9,12 @@ import {
   actionConfigToCompiledGraphTarget,
   checkAssertionsForDependency,
   configTargetToCompiledGraphTarget,
-  nativeRequire,
+  requireActionsConfigFile,
   resolvableAsTarget,
   resolveActionsConfigFilename,
+  setActionJobLabels,
   toResolvable,
-  validateQueryString
+  validateQueryString,
 } from "df/core/utils";
 import { dataform } from "df/protos/ts";
 
@@ -27,61 +28,65 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
   public contextableQuery: Contextable<ITableContext, string>;
 
   private proto = dataform.DataPreparation.create();
+  private resolvedYamlDefinition?: { [key: string]: any };
 
   constructor(
     session?: Session,
     config?: dataform.ActionConfig.DataPreparationConfig,
-    configPath?: string
+    configPath?: string,
   ) {
     super(session);
     this.session = session;
+
+    this.normalizeLegacyConfigDependencies(config as Record<string, any>);
+    this.normalizeLegacyConfigAliases(config as Record<string, any>);
 
     if (!config.name) {
       // Ensure we extract only the file name.
       // This handles both .yaml and .dp.yaml extensions
       const fileName = Path.filename(config.filename);
+      const lowerFileName = fileName.toLowerCase();
 
-      if (fileName.toLowerCase().endsWith(".dp.yaml") ||
-          fileName.toLowerCase().endsWith(".dp.sqlx")) {
+      if (lowerFileName.endsWith(".dp.yaml") || lowerFileName.endsWith(".dp.sqlx")) {
         config.name = fileName.slice(0, -8);
-      } else if (
-        fileName.toLowerCase().endsWith(".yaml") ||
-        fileName.toLowerCase().endsWith(".sqlx")
-      ) {
+      } else if (lowerFileName.endsWith(".yaml") || lowerFileName.endsWith(".sqlx")) {
         config.name = fileName.slice(0, -5);
       } else {
         throw new Error("Only YAML and SQLX files are supported");
       }
-    } else if (config.name.endsWith(".dp") &&
-        config.filename.endsWith(".dp.sqlx")) {
+    } else if (
+      config.name.toLowerCase().endsWith(".dp") &&
+      config.filename.toLowerCase().endsWith(".dp.sqlx")
+    ) {
       // SQLX actions have the name set in the config from the file name.
       // Remove the .dp suffix to avoid compilation failures.
       config.name = config.name.slice(0, -3);
     }
 
-    const extension = Path.fileExtension(config.filename);
+    const extension = Path.fileExtension(config.filename).toLowerCase();
     if (extension === "yaml") {
       this.configureYaml(session, config, configPath);
-    } else if (extension === "sqlx") {
+    } else if (extension === "sqlx" && !configPath) {
       this.configureSqlx(session, config);
+    } else {
+      throw new Error("Only YAML and SQLX files are supported");
     }
+
+    setActionJobLabels(this.proto, config.jobLabels, this.session);
   }
 
   /**
    * @hidden
    */
   public config(config: any) {
-    if (config.database) {
-      this.database(config.database);
+    const normalizedConfig = { ...config };
+    this.resolveLegacyAlias(normalizedConfig, "database", "project", this.proto.fileName);
+    this.resolveLegacyAlias(normalizedConfig, "schema", "dataset", this.proto.fileName);
+    if (normalizedConfig.project) {
+      this.database(normalizedConfig.project);
     }
-    if (config.project) {
-      this.database(config.project);
-    }
-    if (config.schema) {
-      this.schema(config.schema);
-    }
-    if (config.dataset) {
-      this.schema(config.dataset);
+    if (normalizedConfig.dataset) {
+      this.schema(normalizedConfig.dataset);
     }
     return this;
   }
@@ -96,8 +101,8 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
    */
   public dependencies(value: Resolvable | Resolvable[]) {
     const newDependencies = Array.isArray(value) ? value : [value];
-    newDependencies.forEach(resolvable =>
-      this.proto.dependencyTargets.push(checkAssertionsForDependency(this, resolvable))
+    newDependencies.forEach((resolvable) =>
+      this.proto.dependencyTargets.push(checkAssertionsForDependency(this, resolvable)),
     );
     return this;
   }
@@ -127,28 +132,40 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
     return verifyObjectMatchesProto(
       dataform.DataPreparation,
       this.proto,
-      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM
+      VerifyProtoErrorBehaviour.SUGGEST_REPORTING_TO_DATAFORM_TEAM,
     );
   }
 
   public database(database: string) {
-    this.proto.target = this.applySessionToTarget(
-      dataform.Target.create({ ...this.proto.target, database }),
-      this.session.projectConfig,
-      this.proto.fileName,
-      { validateTarget: true }
-    );
+    this.setTargetDatabase(this.proto, database);
+    this.syncPrimaryTargetOutputs();
     return this;
   }
 
   public schema(schema: string) {
-    this.proto.target = this.applySessionToTarget(
-      dataform.Target.create({ ...this.proto.target, schema }),
-      this.session.projectConfig,
-      this.proto.fileName,
-      { validateTarget: true }
-    );
+    this.setTargetSchema(this.proto, schema);
+    this.syncPrimaryTargetOutputs();
     return this;
+  }
+
+  private syncPrimaryTargetOutputs() {
+    const finalizedPrimaryTarget = this.finalizeTarget(dataform.Target.create(this.proto.target));
+    if (this.proto.targets?.length) {
+      this.proto.targets[0] = finalizedPrimaryTarget;
+    }
+    if (this.proto.canonicalTargets?.length) {
+      this.proto.canonicalTargets[0] = this.proto.canonicalTarget;
+    }
+    if (this.resolvedYamlDefinition?.nodes) {
+      const primaryDestinationNode = (
+        this.resolvedYamlDefinition.nodes as Array<{ [key: string]: any }>
+      ).find((node) => node.destination?.table);
+      if (primaryDestinationNode) {
+        primaryDestinationNode.destination.table =
+          this.targetToTableReference(finalizedPrimaryTarget);
+        this.proto.dataPreparationYaml = dumpYaml(this.resolvedYamlDefinition);
+      }
+    }
   }
 
   private configureYamlWithoutTargets(
@@ -156,22 +173,26 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
       [key: string]: any;
     },
     session?: Session,
-    config?: dataform.ActionConfig.DataPreparationConfig
+    config?: dataform.ActionConfig.DataPreparationConfig,
   ) {
     const defaultTarget = dataform.Target.create({ name: config.name });
-    this.proto.target = this.finalizeTarget(
-      this.applySessionToTarget(defaultTarget, session.projectConfig, config.filename, {
-        validateTarget: true
-      })
+    const resolvedTarget = this.applySessionToTarget(
+      defaultTarget,
+      session.projectConfig,
+      config.filename,
+      {
+        validateTarget: true,
+      },
     );
-    this.proto.targets = [this.proto.target];
+    this.proto.target = resolvedTarget;
+    this.proto.targets = [this.finalizeTarget(resolvedTarget)];
     this.proto.canonicalTarget = this.applySessionToTarget(
       defaultTarget,
-      session.canonicalProjectConfig
+      session.canonicalProjectConfig,
     );
     this.proto.canonicalTargets = [this.proto.canonicalTarget];
-    const resolvedDefinition = this.applySessionToDataPreparationContents(dataPreparationAsJson);
-    this.proto.dataPreparationYaml = dumpYaml(resolvedDefinition);
+    this.resolvedYamlDefinition = this.applySessionToDataPreparationContents(dataPreparationAsJson);
+    this.proto.dataPreparationYaml = dumpYaml(this.resolvedYamlDefinition);
   }
 
   private configureYamlWithTargets(
@@ -180,21 +201,21 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
       [key: string]: any;
     },
     session?: Session,
-    config?: dataform.ActionConfig.DataPreparationConfig
+    config?: dataform.ActionConfig.DataPreparationConfig,
   ) {
-    const resolvedTargets = targets.map(target =>
+    const resolvedTargets = targets.map((target) =>
       this.applySessionToTarget(target, session.projectConfig, config.filename, {
-        validateTarget: true
-      })
+        validateTarget: true,
+      }),
     );
     // Finalize list of targets.
-    this.proto.targets = resolvedTargets.map(target => this.finalizeTarget(target));
-    this.proto.canonicalTargets = targets.map(target =>
-      this.applySessionToTarget(target, session.canonicalProjectConfig)
+    this.proto.targets = resolvedTargets.map((target) => this.finalizeTarget(target));
+    this.proto.canonicalTargets = targets.map((target) =>
+      this.applySessionToTarget(target, session.canonicalProjectConfig),
     );
     // Resolve all table references with compilation overrides and encode resolved proto instance
-    const resolvedDefinition = this.applySessionToDataPreparationContents(dataPreparationAsJson);
-    this.proto.dataPreparationYaml = dumpYaml(resolvedDefinition);
+    this.resolvedYamlDefinition = this.applySessionToDataPreparationContents(dataPreparationAsJson);
+    this.proto.dataPreparationYaml = dumpYaml(this.resolvedYamlDefinition);
 
     // Set the unique target key as the first target defined.
     // TODO: Remove once multiple targets are supported.
@@ -202,9 +223,9 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
     this.proto.canonicalTarget = this.proto.canonicalTargets[0];
   }
 
-  private applySessionToDataPreparationContents(definition: {
+  private applySessionToDataPreparationContents(definition: { [key: string]: any }): {
     [key: string]: any;
-  }): { [key: string]: any } {
+  } {
     // Handle empty definitions
     if (!definition) {
       return definition;
@@ -215,7 +236,7 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
     const errorTable = definition.configuration?.errorTable;
     if (errorTable) {
       definition.configuration.errorTable = this.applySessionToTableReference(
-        errorTable as { [key: string]: string }
+        errorTable as { [key: string]: string },
       );
     }
 
@@ -227,7 +248,7 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
         const sourceTable = node.source?.table;
         if (sourceTable) {
           definition.nodes[index].source.table = this.applySessionToTableReference(
-            sourceTable as { [key: string]: string }
+            sourceTable as { [key: string]: string },
           );
         }
 
@@ -235,7 +256,7 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
         const destinationTable = node.destination?.table;
         if (destinationTable) {
           definition.nodes[index].destination.table = this.applySessionToTableReference(
-            destinationTable as { [key: string]: string }
+            destinationTable as { [key: string]: string },
           );
         }
       });
@@ -248,28 +269,32 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
     const target: dataform.ITarget = {
       database: tableReference.project,
       schema: tableReference.dataset,
-      name: tableReference.table
+      name: tableReference.table,
     };
     const resolvedTarget = this.applySessionToTarget(
       dataform.Target.create(target),
-      this.session.projectConfig
+      this.session.projectConfig,
     );
-    // Convert resolved target into a Data Preparation Table Reference
+    return this.targetToTableReference(this.finalizeTarget(resolvedTarget));
+  }
+
+  private targetToTableReference(finalizedTarget: dataform.ITarget): { [key: string]: string } {
+    // Convert finalized target into a Data Preparation Table Reference
     let resolvedTableReference: { [key: string]: string } = {
-      table: this.session.finalizeName(resolvedTarget.name)
+      table: finalizedTarget.name,
     };
 
     // Ensure project and dataset field are added in order
-    if (resolvedTarget.schema) {
+    if (finalizedTarget.schema) {
       resolvedTableReference = {
-        dataset: this.session.finalizeSchema(resolvedTarget.schema),
-        ...resolvedTableReference
+        dataset: finalizedTarget.schema,
+        ...resolvedTableReference,
       };
     }
-    if (resolvedTarget.database) {
+    if (finalizedTarget.database) {
       resolvedTableReference = {
-        project: this.session.finalizeDatabase(resolvedTarget.database),
-        ...resolvedTableReference
+        project: finalizedTarget.database,
+        ...resolvedTableReference,
       };
     }
     return resolvedTableReference;
@@ -279,13 +304,13 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
     const targets: dataform.Target[] = [];
 
     if (definition && definition.nodes) {
-      (definition.nodes as Array<{ [key: string]: any }>).forEach(node => {
+      (definition.nodes as Array<{ [key: string]: any }>).forEach((node) => {
         const table = node.destination?.table;
         if (table) {
           const compiledGraphTarget: dataform.ITarget = {
             database: table.project,
             schema: table.dataset,
-            name: table.table
+            name: table.table,
           };
           targets.push(dataform.Target.create(compiledGraphTarget));
         }
@@ -297,16 +322,16 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
   private configureYaml(
     session?: Session,
     config?: dataform.ActionConfig.DataPreparationConfig,
-    configPath?: string
+    configPath?: string,
   ) {
     config.filename = resolveActionsConfigFilename(config.filename, configPath);
-    const dataPreparationAsJson = nativeRequire(config.filename).asJson;
+    const dataPreparationAsJson = requireActionsConfigFile(config.filename, session, "yaml").asJson;
 
     // Find targets
     const targets = this.getTargets(
       dataPreparationAsJson as {
         [key: string]: any;
-      }
+      },
     );
 
     // if there are targets in the data preparation, resolve and set targets.
@@ -321,9 +346,12 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
     this.proto.tags = config.tags;
     if (config.dependencyTargets) {
       this.dependencies(
-        config.dependencyTargets.map(dependencyTarget =>
-          configTargetToCompiledGraphTarget(dataform.ActionConfig.Target.create(dependencyTarget))
-        )
+        config.dependencyTargets.map((dependencyTarget) =>
+          configTargetToCompiledGraphTarget(
+            dataform.ActionConfig.Target.create(dependencyTarget),
+            session.projectConfig?.defaultLakehouseConfig,
+          ),
+        ),
       );
     }
     this.proto.fileName = config.filename;
@@ -340,7 +368,7 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
     // Add Error Table if specified as a secondary target
     if (config.errorTable != null) {
       const errorTableConfig = dataform.ActionConfig.DataPreparationConfig.ErrorTableConfig.create(
-        config.errorTable
+        config.errorTable,
       );
       const errorTableTarget = actionConfigToCompiledGraphTarget(errorTableConfig);
 
@@ -350,36 +378,39 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
 
     // Add Load configuration
     this.proto.load = this.mapLoadMode(
-        config.loadMode?.mode,
-        config.loadMode?.incrementalColumn,
-        config.loadMode?.uniqueKey);
+      config.loadMode?.mode,
+      config.loadMode?.incrementalColumn,
+      config.loadMode?.uniqueKey,
+    );
 
     // Resolve targets
-    this.proto.targets = targets
-      .map(target =>
-        this.applySessionToTarget(target, session.projectConfig, config.filename, {
-          validateTarget: true
-        })
-      )
-      .map(target => this.finalizeTarget(target));
+    const resolvedTargets = targets.map((target) =>
+      this.applySessionToTarget(target, session.projectConfig, config.filename, {
+        validateTarget: true,
+      }),
+    );
+    this.proto.targets = resolvedTargets.map((target) => this.finalizeTarget(target));
 
     // Add target and error table to proto
-    this.proto.target = this.proto.targets[0];
+    this.proto.target = resolvedTargets[0];
     if (this.proto.targets.length > 1) {
       this.proto.errorTable = this.proto.targets[1];
     }
 
     // resolve canonical targets
-    this.proto.canonicalTargets = targets.map(target =>
-      this.applySessionToTarget(target, session.canonicalProjectConfig)
+    this.proto.canonicalTargets = targets.map((target) =>
+      this.applySessionToTarget(target, session.canonicalProjectConfig),
     );
     this.proto.canonicalTarget = this.proto.canonicalTargets[0];
 
     if (config.dependencyTargets) {
       this.dependencies(
-        config.dependencyTargets.map(dependencyTarget =>
-          configTargetToCompiledGraphTarget(dataform.ActionConfig.Target.create(dependencyTarget))
-        )
+        config.dependencyTargets.map((dependencyTarget) =>
+          configTargetToCompiledGraphTarget(
+            dataform.ActionConfig.Target.create(dependencyTarget),
+            session.projectConfig?.defaultLakehouseConfig,
+          ),
+        ),
       );
     }
 
@@ -388,7 +419,6 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
     if (config.disabled) {
       this.proto.disabled = config.disabled;
     }
-    this.query(nativeRequire(config.filename).query);
   }
 
   // The type of onSchemaChange depends on the source file:
@@ -398,28 +428,34 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
   private mapLoadMode(
     loadMode?: string | number,
     incrementalColumn?: string,
-    uniqueKey?: string[]
+    uniqueKey?: string[],
   ): dataform.LoadConfiguration {
     if (!loadMode) {
       return dataform.LoadConfiguration.create({ replace: {} });
     }
 
-    switch (loadMode.toString().toUpperCase()) {
+    const normalizedLoadMode = typeof loadMode === "string" ? loadMode.toUpperCase() : loadMode;
+    switch (normalizedLoadMode) {
       case "REPLACE_TABLE":
+      case dataform.ActionConfig.LoadMode.REPLACE_TABLE:
         return dataform.LoadConfiguration.create({ replace: {} });
       case "APPEND":
+      case dataform.ActionConfig.LoadMode.APPEND:
         return dataform.LoadConfiguration.create({ append: {} });
       case "MAXIMUM":
+      case dataform.ActionConfig.LoadMode.MAXIMUM:
         return dataform.LoadConfiguration.create({
-          maximum: { columnName: this.validateLoadModeColumnName(incrementalColumn) }
+          maximum: { columnName: this.validateLoadModeColumnName(incrementalColumn) },
         });
       case "UNIQUE":
+      case dataform.ActionConfig.LoadMode.UNIQUE:
         return dataform.LoadConfiguration.create({
-          unique: { columnName: this.validateLoadModeColumnName(incrementalColumn) }
+          unique: { columnName: this.validateLoadModeColumnName(incrementalColumn) },
         });
       case "MERGE":
+      case dataform.ActionConfig.LoadMode.MERGE:
         return dataform.LoadConfiguration.create({
-          merge: { uniqueKey: this.validateUniqueKey(uniqueKey) }
+          merge: { uniqueKey: this.validateUniqueKey(uniqueKey) },
         });
       default:
         throw new Error(`LoadMode value "${loadMode}" is not supported`);
@@ -442,9 +478,12 @@ export class DataPreparation extends ActionBuilder<dataform.DataPreparation> {
 }
 
 export class DataPreparationContext implements ITableContext {
-  public EXPECT : string = " /* @@VALIDATION */ WHERE ";
+  public EXPECT: string = " /* @@VALIDATION */ WHERE ";
 
-  constructor(private dataPreparation: DataPreparation, private isIncremental = false) {}
+  constructor(
+    private dataPreparation: DataPreparation,
+    private isIncremental = false,
+  ) {}
 
   public config(config: dataform.ActionConfig.DataPreparationConfig) {
     this.dataPreparation.config(config);
@@ -461,7 +500,9 @@ export class DataPreparationContext implements ITableContext {
 
   public ref(ref: Resolvable | string[], ...rest: string[]): string {
     ref = toResolvable(ref, rest);
-    if (!resolvableAsTarget(ref)) {
+    if (
+      !resolvableAsTarget(ref, this.dataPreparation.session.projectConfig?.defaultLakehouseConfig)
+    ) {
       this.dataPreparation.session.compileError(new Error(`Action name is not specified`));
       return "";
     }
@@ -480,7 +521,7 @@ export class DataPreparationContext implements ITableContext {
   public database(): string {
     if (!this.dataPreparation.getTarget().database) {
       this.dataPreparation.session.compileError(
-        new Error(`Warehouse does not support multiple databases`)
+        new Error(`Warehouse does not support multiple databases`),
       );
       return "";
     }

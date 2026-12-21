@@ -1,10 +1,8 @@
-import * as fs from "fs";
 import * as path from "path";
 import yargs from "yargs";
 
 import { credentials } from "df/cli/api";
 import { BigQueryDbAdapter } from "df/cli/api/dbadapters/bigquery";
-import { prettyJsonStringify } from "df/cli/api/utils";
 import { assertProjectDirExists, IProjectDirArgs, projectDirOption } from "df/cli/common_options";
 import { print, printInitCredsResult, printSuccess } from "df/cli/console";
 import { getBigQueryCredentials } from "df/cli/credentials";
@@ -19,8 +17,8 @@ const testConnectionOption: INamedOption<yargs.Options, IInitCredsArgs> = {
   option: {
     describe: "If true, a test query will be run using your final credentials.",
     type: "boolean",
-    default: true
-  }
+    default: true,
+  },
 };
 
 export const initCredsCommand: ICommand<IInitCredsArgs> = {
@@ -31,7 +29,7 @@ export const initCredsCommand: ICommand<IInitCredsArgs> = {
   positionalOptions: [projectDirOption],
   options: [testConnectionOption],
   check: [assertProjectDirExists],
-  processFn: async argv => {
+  processFn: async (argv) => {
     const finalCredentials = getBigQueryCredentials();
     if (argv.testConnection) {
       print("\nRunning connection test...");
@@ -47,19 +45,16 @@ export const initCredsCommand: ICommand<IInitCredsArgs> = {
         }
         case credentials.TestResultStatus.OTHER_ERROR: {
           throw new Error(
-            `Credentials test query failed: ${testResult.error.stack || testResult.error.message}`
+            `Credentials test query failed: ${testResult.error.stack || testResult.error.message}`,
           );
         }
       }
     } else {
       print("\nCredentials test query was not run.\n");
     }
-    const filePath = path.resolve(
-      argv.projectDir,
-      credentials.CREDENTIALS_FILENAME
-    );
-    fs.writeFileSync(filePath, prettyJsonStringify(finalCredentials));
+    const filePath = path.resolve(argv.projectDir, credentials.CREDENTIALS_FILENAME);
+    credentials.write(filePath, finalCredentials);
     printInitCredsResult(filePath);
     return 0;
-  }
+  },
 };
